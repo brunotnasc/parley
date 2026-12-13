@@ -1,0 +1,64 @@
+{
+  "name": "@brunotnasc/parley",
+  "version": "0.1.0",
+  "description": "Lightweight, provider-agnostic multi-agent MCP bridge and Agent Council toolkit.",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/brunotnasc/parley.git"
+  },
+  "homepage": "https://github.com/brunotnasc/parley#readme",
+  "bugs": {
+    "url": "https://github.com/brunotnasc/parley/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "parley": "./bin/parley.mjs",
+    "parley-mcp": "./src/mcp/server.mjs"
+  },
+  "files": [
+    "bin/*.mjs",
+    "src/**/*.mjs",
+    "src/council/rubrics/*.md",
+    "scripts/setup.mjs",
+    "scripts/doctor.mjs",
+    "hosts/antigravity/plugins/parley/plugin.json",
+    "hosts/antigravity/plugins/parley/mcp_config.example.json",
+    "hosts/antigravity/plugins/parley/assets/*.svg",
+    "hosts/antigravity/plugins/parley/skills/**/SKILL.md",
+    "config.example.json",
+    "docs/architecture.md",
+    "docs/compatibility.md",
+    "docs/council-protocol.md",
+    "docs/security.md",
+    "CHANGELOG.md",
+    "README.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "!**/.env*",
+    "!**/*.local.*",
+    "!**/*.log",
+    "!**/mcp_config.json"
+  ],
+  "scripts": {
+    "start": "node src/mcp/server.mjs",
+    "setup": "node scripts/setup.mjs",
+    "doctor": "node scripts/doctor.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "verify:pack": "node scripts/verify-pack.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "multi-agent",
+    "agent-council",
+    "codex",
+    "antigravity",
+    "cli"
+  ]
+}

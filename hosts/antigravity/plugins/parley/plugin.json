@@ -1,0 +1,12 @@
+{
+  "name": "parley",
+  "displayName": "Parley",
+  "version": "0.1.0",
+  "logo": "assets/logo.svg",
+  "description": "Provider-agnostic multi-agent MCP bridge and Agent Council toolkit for consulting, reviewing with, and delegating isolated worktree tasks to external CLI agents.",
+  "suggestedPrompts": [
+    "Check available Parley providers and ask Codex for a second opinion on this architecture",
+    "Convene an Agent Council to compare our design options and surface blind spots",
+    "Run a Parley read-only code review of my uncommitted changes"
+  ]
+}

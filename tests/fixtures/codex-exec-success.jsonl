@@ -1,0 +1,5 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000001"}
+{"type":"item.completed","item":{"id":"item_0","type":"error","message":"Codex is ignoring 1 unrecognized configuration setting in ~/.codex/config.toml."}}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"PARLEY_PROBE_OK"}}
+{"type":"turn.completed","usage":{"input_tokens":1250,"cached_input_tokens":800,"cache_write_input_tokens":0,"output_tokens":12,"reasoning_output_tokens":0}}

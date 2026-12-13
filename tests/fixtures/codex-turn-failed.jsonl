@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"00000000-0000-4000-8000-000000000003"}
+{"type":"turn.started"}
+{"type":"error","message":"Authentication expired. Run `codex login` to re-authenticate."}
+{"type":"turn.failed","error":{"message":"Authentication expired. Run `codex login` to re-authenticate."}}

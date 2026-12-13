@@ -1,0 +1,22 @@
+{
+  "defaultProvider": "codex",
+  "defaultWaitMs": 45000,
+  "defaultStatusWaitMs": 30000,
+  "maxWaitMs": 300000,
+  "jobRetentionMs": 1800000,
+  "maxBufferedLines": 200,
+  "maxDelegationDepth": 1,
+  "preferredRuntime": "host-native",
+  "reportUsage": true,
+  "worktreeRoot": null,
+  "worktreeWarnThreshold": 10,
+  "providers": {
+    "codex": {
+      "command": "codex",
+      "model": null,
+      "reasoningEffort": null,
+      "profile": null,
+      "extraConfig": {}
+    }
+  }
+}
