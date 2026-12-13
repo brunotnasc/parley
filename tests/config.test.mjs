@@ -184,7 +184,7 @@ describe('loadConfig', () => {
           env: { LOCALAPPDATA: 'C:\\Users\\example\\AppData\\Local' },
           homedir: 'C:\\Users\\example',
         }),
-        path.join('C:\\Users\\example\\AppData\\Local', 'parley', 'worktrees'),
+        path.win32.join('C:\\Users\\example\\AppData\\Local', 'parley', 'worktrees'),
       );
       assert.equal(
         resolveDefaultWorktreeRoot({

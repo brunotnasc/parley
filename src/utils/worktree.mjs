@@ -569,6 +569,7 @@ async function scopedRemoveWorktree({
   reservedStat,
   canonicalRoot,
   emptyHooksDir,
+  requireRegistered = false,
   env = process.env,
 }) {
   // Always use an independent cleanup signal/timeout (never an already-aborted request signal)
@@ -649,6 +650,13 @@ async function scopedRemoveWorktree({
       return {
         removed: false,
         warning: `Could not cleanly remove pre-spawn worktree ${canonicalTarget}: ${rmRes.stderr.trim() || `exit code ${rmRes.exitCode}`}`,
+      };
+    }
+
+    if (requireRegistered) {
+      return {
+        removed: false,
+        warning: `Refused rollback because reserved directory identity changed or is no longer a registered Git worktree at: ${canonicalTarget}`,
       };
     }
 
@@ -812,6 +820,7 @@ export async function createManagedWorktree({
           reservedStat,
           canonicalRoot,
           emptyHooksDir: canonicalEmptyHooksDir,
+          requireRegistered: true,
           env,
         });
       }
