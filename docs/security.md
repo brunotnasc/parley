@@ -44,7 +44,7 @@ Two different mechanisms can make a council or consultation seat read-only, and 
 - **External CLI seats:** Parley enforces read-only in code (hardcoded sandbox flags, protected config keys, strict schemas), verified by tests.
 - **Host-native seats:** a Markdown skill cannot make an arbitrary host session read-only. A skill may only bind to a host mechanism that is documented or verified to enforce read-only access with a fresh context, and must decline the route otherwise. Host primitives that share a writable message board or create full write-capable conversations (for example Antigravity's `swarm` and `ConversationService/CreateConversation`) are not eligible blind seats.
 
-Vendor identity follows the same rule: Parley's `defaultVendor` and per-job `attribution` are expectations and requests until a runtime emits confirming evidence, and an opaque host alias or a model's self-report never establishes a vendor.
+Vendor identity follows the same rule: Parley's `defaultVendor` and per-job `attribution` record route expectations and explicit model requests from known inputs—not proof of the upstream model served—and an opaque host alias or a model's self-report never establishes a vendor.
 
 ## 3. Config Trust Boundary
 

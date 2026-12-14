@@ -14,6 +14,7 @@ import { buildEffectiveEnv, runCommandSimple } from '../src/utils/exec.mjs';
 import {
   inspectRegistrationReceipt,
   normalizePathKey,
+  normalizeRegistryOwnerKey,
   readExistingPluginsJson,
   toForwardSlashPath,
 } from './setup.mjs';
@@ -101,8 +102,8 @@ export function inspectRegistration({
 }) {
   const releasesDir = path.join(parleyHome, 'releases');
   const receiptPath = path.join(parleyHome, 'registration.json');
-  const pluginsJsonKey = normalizePathKey(path.resolve(pluginsJsonPath), platform);
-  const defaultPluginsJsonKey = normalizePathKey(
+  const pluginsJsonKey = normalizeRegistryOwnerKey(path.resolve(pluginsJsonPath), platform);
+  const defaultPluginsJsonKey = normalizeRegistryOwnerKey(
     path.join(path.resolve(homedir), '.gemini', 'config', 'plugins.json'),
     platform,
   );
@@ -124,7 +125,7 @@ export function inspectRegistration({
     };
   }
 
-  const receiptInfo = inspectRegistrationReceipt(receiptPath);
+  const receiptInfo = inspectRegistrationReceipt(receiptPath, { platform });
   const receipt = receiptInfo.receipt;
   const receiptKey = receipt?.pluginsRoot
     ? normalizePathKey(receipt.pluginsRoot, platform)
@@ -159,10 +160,12 @@ export function inspectRegistration({
     }
   }
 
-  // Only let receipt schema/read errors block diagnostics for the default registry
+  // Only let receipt schema/corrupt/read errors block diagnostics for the default registry
   // or a selected registry that actually references a Parley registration.
   if (
-    (receiptInfo.status === 'unsupported-schema' || receiptInfo.status === 'read-error') &&
+    (receiptInfo.status === 'unsupported-schema' ||
+      receiptInfo.status === 'read-error' ||
+      receiptInfo.status === 'corrupt') &&
     (isDefaultRegistry || matches.length > 0)
   ) {
     return {
@@ -174,7 +177,10 @@ export function inspectRegistration({
       mcpConfigPath: null,
       launcher: null,
       expectedVersion: null,
-      error: receiptInfo.error,
+      error:
+        receiptInfo.status === 'corrupt'
+          ? `Malformed Parley registration receipt at ${receiptPath}: ${receiptInfo.error}`
+          : receiptInfo.error,
     };
   }
 
@@ -843,7 +849,6 @@ function evaluateProvidersPayload(payload) {
       defaultWaitMs: payload.defaultWaitMs ?? null,
       defaultStatusWaitMs: payload.defaultStatusWaitMs ?? null,
       preferredRuntime: payload.preferredRuntime ?? null,
-      reportUsage: payload.reportUsage ?? null,
     },
   };
 }

@@ -1,4 +1,3 @@
-import { normalizeUsage } from './base.mjs';
 import { resolveCommand, runCommandSimple } from '../utils/exec.mjs';
 
 const SAFE_CONFIG_KEY_RE = /^[A-Za-z0-9_.-]+$/;
@@ -155,9 +154,9 @@ export function classifyCodexLoginStatus(
     const hasApiKeyEnv =
       hasEnvVarKey(env, 'CODEX_API_KEY', platform) ||
       hasEnvVarKey(env, 'OPENAI_API_KEY', platform);
-    const isStockVendor = buildCodexAttribution({}, defaults).expectedVendor === CODEX_DEFAULT_VENDOR;
+    const isStockAuthConfig = !hasRedirectingCodexConfig({}, defaults);
 
-    if (hasApiKeyEnv || !isStockVendor) {
+    if (hasApiKeyEnv || !isStockAuthConfig) {
       return {
         authStatus: 'unknown',
         authDetail: 'No saved CLI login; non-stock or API-key authentication may be active.',
@@ -185,25 +184,60 @@ function nonEmptyTrimmed(value) {
   return trimmed.length > 0 ? trimmed : null;
 }
 
+function isStockCodexCommand(command) {
+  if (command === undefined || command === null) return true;
+  return nonEmptyTrimmed(command) === 'codex';
+}
+
+function hasRedirectingCodexConfig(opts = {}, defaults = {}) {
+  if (nonEmptyTrimmed(opts.profile ?? defaults.profile) !== null) {
+    return true;
+  }
+  const mergedExtra = {
+    ...(defaults.extraConfig ?? {}),
+    ...(opts.extraConfig ?? {}),
+  };
+  for (const [key, value] of Object.entries(mergedExtra)) {
+    if (value === undefined || value === null) continue;
+    const lowerKey = key.toLowerCase();
+    if (lowerKey === 'model_provider') {
+      if (key !== 'model_provider' || value !== CODEX_DEFAULT_VENDOR) {
+        return true;
+      }
+    } else if (
+      lowerKey.startsWith('model_providers') ||
+      lowerKey.includes('base_url') ||
+      lowerKey.includes('endpoint')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Builds passive identity attribution for a Codex invocation.
  *
  * `expectedVendor` is only the stock-config expectation. It is cleared to `null`
- * whenever explicit invocation settings could redirect Codex to another vendor:
- * a profile, a `model_provider` other than the exact stock ID `openai` (Codex
- * matches provider IDs case-sensitively), or any provider/endpoint override such
- * as `openai_base_url` or `model_providers.*`. Ambient settings in the user's own
- * Codex config files are intentionally not parsed.
+ * whenever explicit invocation or provider settings could redirect Codex to
+ * another vendor: a custom provider `command`, a profile, a `model_provider`
+ * other than the exact stock ID `openai` (Codex matches provider IDs
+ * case-sensitively), or any provider/endpoint override such as `openai_base_url`
+ * or `model_providers.*`. Ambient settings in the user's own Codex config files
+ * are intentionally not parsed.
  *
- * `requestedModel` mirrors the explicit model selection Parley passes to Codex:
- * `-m` (call/config model) takes precedence over `extraConfig.model` (exact key,
- * as Codex config keys are case-sensitive), and native review prefers an explicit
- * `extraConfig.review_model`. Models that Codex resolves from its own config files
- * are not parsed and stay null.
+ * `requestedModel` is included only when Parley explicitly passes a model
+ * selection to Codex: `-m` (call/config model) takes precedence over
+ * `extraConfig.model` (exact key, as Codex config keys are case-sensitive), and
+ * native review prefers an explicit `extraConfig.review_model`. Models that
+ * Codex resolves from its own config files are not parsed and are omitted.
  */
-export function buildCodexAttribution(opts = {}, defaults = {}, { operation = 'ask' } = {}) {
+export function buildCodexAttribution(
+  opts = {},
+  defaults = {},
+  { operation = 'ask', command } = {},
+) {
   const flagModel = nonEmptyTrimmed(opts.model ?? defaults.model);
-  const profile = nonEmptyTrimmed(opts.profile ?? defaults.profile);
   const mergedExtra = {
     ...(defaults.extraConfig ?? {}),
     ...(opts.extraConfig ?? {}),
@@ -211,33 +245,25 @@ export function buildCodexAttribution(opts = {}, defaults = {}, { operation = 'a
 
   let configModel = null;
   let reviewModel = null;
-  let vendorRedirectable = profile !== null;
   for (const [key, value] of Object.entries(mergedExtra)) {
     if (value === undefined || value === null) continue;
-    const lowerKey = key.toLowerCase();
     if (key === 'model') {
       configModel = nonEmptyTrimmed(value);
     } else if (key === 'review_model') {
       reviewModel = nonEmptyTrimmed(value);
-    } else if (lowerKey === 'model_provider') {
-      if (key !== 'model_provider' || value !== CODEX_DEFAULT_VENDOR) {
-        vendorRedirectable = true;
-      }
-    } else if (
-      lowerKey.startsWith('model_providers') ||
-      lowerKey.includes('base_url') ||
-      lowerKey.includes('endpoint')
-    ) {
-      vendorRedirectable = true;
     }
   }
+
+  const effectiveCommand = opts.command ?? command ?? defaults.command;
+  const vendorRedirectable =
+    !isStockCodexCommand(effectiveCommand) || hasRedirectingCodexConfig(opts, defaults);
 
   const requestedModel =
     (operation === 'review' ? reviewModel : null) ?? flagModel ?? configModel;
 
   return {
     expectedVendor: vendorRedirectable ? null : CODEX_DEFAULT_VENDOR,
-    requestedModel,
+    ...(requestedModel ? { requestedModel } : {}),
   };
 }
 
@@ -265,7 +291,6 @@ export function createCodexOutputParser(options = {}) {
   const maxNonJsonTail = options.maxNonJsonTail ?? 20;
   let sessionId = null;
   let turnCompleted = false;
-  let usage = null;
   let commandCount = 0;
   let nonJsonLineCount = 0;
   const messages = [];
@@ -317,7 +342,6 @@ export function createCodexOutputParser(options = {}) {
 
         case 'turn.completed':
           turnCompleted = true;
-          usage = normalizeUsage(event.usage);
           return { eventType: event.type, isTerminal: true };
 
         case 'turn.failed': {
@@ -379,10 +403,6 @@ export function createCodexOutputParser(options = {}) {
         sessionId,
         response,
         messages,
-        usage,
-        // Codex JSONL does not currently emit a reliable served model/vendor; never infer these.
-        confirmedVendor: null,
-        confirmedModel: null,
         warnings,
         error,
         stats: {
@@ -414,16 +434,18 @@ export function parseCodexOutput(stdout = '', stderr = '', exitCode = 0) {
 export function createCodexProvider(providerConfig = {}) {
   const command = providerConfig.command ?? 'codex';
   const defaults = {
+    command,
     model: providerConfig.model ?? null,
     reasoningEffort: providerConfig.reasoningEffort ?? null,
     profile: providerConfig.profile ?? null,
     extraConfig: providerConfig.extraConfig ?? {},
   };
+  const configuredDefaultVendor = buildCodexAttribution({}, defaults).expectedVendor;
 
   return {
     id: 'codex',
     displayName: 'OpenAI Codex CLI',
-    defaultVendor: CODEX_DEFAULT_VENDOR,
+    defaultVendor: configuredDefaultVendor,
     capabilities: Object.freeze({
       ask: true,
       resume: true,

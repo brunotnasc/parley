@@ -4,8 +4,9 @@
  * Every provider adapter wraps an external CLI and exposes a uniform interface:
  * - id: string (e.g. "codex", "claude", "agy")
  * - displayName: string
- * - defaultVendor?: string | null (model vendor the CLI targets with its stock
- *   configuration, e.g. "openai"; an expectation, never proof of the vendor that
+ * - defaultVendor?: string | null (model vendor the CLI is expected to target
+ *   under its configured route, e.g. "openai", or null when configured settings
+ *   could redirect the CLI; an expectation, never proof of the vendor that
  *   actually served a given job)
  * - capabilities: { ask: boolean, resume: boolean, review: boolean, worktreeEdit: boolean, worktreeResume: boolean }
  * - detect(): Promise<ProviderDetectionResult>
@@ -17,11 +18,11 @@
  * - parseOutput(stdout, stderr, exitCode): ParsedProviderOutput
  *
  * Optional identity attribution (passive metadata; Parley never routes on it):
- * - InvocationSpec.attribution?: { expectedVendor: string | null, requestedModel: string | null }
- *   `expectedVendor` must be null whenever invocation options could redirect the CLI
- *   to a different vendor (custom profiles, provider overrides).
- * - ParsedProviderOutput.confirmedVendor? / confirmedModel?: string | null, set only
- *   from runtime-emitted evidence, never inferred from the request.
+ * - InvocationSpec.attribution?: { expectedVendor: string | null, requestedModel?: string | null }
+ *   `expectedVendor` must be null whenever invocation or configured provider
+ *   options could redirect the CLI to a different vendor (custom command,
+ *   custom profiles, provider or endpoint overrides). `requestedModel` is
+ *   included only when Parley explicitly passes a model selection.
  */
 
 export const REQUIRED_CAPABILITY_KEYS = Object.freeze([
@@ -91,15 +92,4 @@ export function assertProviderAdapter(adapter) {
     );
   }
   return adapter;
-}
-
-export function normalizeUsage(rawUsage) {
-  if (!rawUsage || typeof rawUsage !== 'object') return null;
-  const normalized = {};
-  for (const [key, value] of Object.entries(rawUsage)) {
-    if (typeof value === 'number' && Number.isFinite(value)) {
-      normalized[key] = value;
-    }
-  }
-  return Object.keys(normalized).length > 0 ? normalized : null;
 }

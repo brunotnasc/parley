@@ -252,6 +252,25 @@ describe('scripts/doctor.mjs', () => {
       assert.equal(legacyReport.registration.ok, true);
       assert.equal(legacyReport.registration.status, 'registered');
       assert.equal(legacyReport.mcpSmokeTest.ok, true);
+
+      // Corrupt, ownerless, and relative-owner receipts must all report malformed on the default registry.
+      for (const badContent of [
+        '{ broken json',
+        JSON.stringify({ schemaVersion: 1 }),
+        JSON.stringify({ schemaVersion: 1, pluginsJsonPath: 'plugins.json' }),
+      ]) {
+        fs.writeFileSync(setupRes.receiptPath, badContent, 'utf8');
+        const corruptReport = await runDoctor({
+          repoRoot,
+          homedir,
+          pluginsJsonPath,
+          env: cleanAuthEnv({ PARLEY_CONFIG: '' }),
+          log: () => {},
+        });
+        assert.equal(corruptReport.ok, false);
+        assert.equal(corruptReport.registration.status, 'malformed');
+        assert.match(corruptReport.registration.error, /Malformed Parley registration receipt/);
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

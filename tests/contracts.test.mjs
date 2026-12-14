@@ -108,9 +108,7 @@ function createContractStubProvider() {
         mode: 'read-only',
         attribution: {
           expectedVendor: 'stub-vendor',
-          confirmedVendor: null,
-          requestedModel: opts.model ?? null,
-          confirmedModel: null,
+          ...(opts.model ? { requestedModel: opts.model } : {}),
         },
       };
     },
@@ -405,7 +403,7 @@ describe('Parley public compatibility contracts', () => {
         assert.equal(providersPayload.defaultProvider, 'stub');
         assert.equal(providersPayload.delegationAllowed, true);
         assert.equal(typeof providersPayload.preferredRuntime, 'string');
-        assert.equal(typeof providersPayload.reportUsage, 'boolean');
+        assert.equal(Object.prototype.hasOwnProperty.call(providersPayload, 'reportUsage'), false);
         assert.equal(Array.isArray(providersPayload.providers), true);
         assert.equal(providersPayload.providers[0].authStatus, 'authenticated');
 
@@ -421,6 +419,17 @@ describe('Parley public compatibility contracts', () => {
         assert.equal(parsedAsk.sessionId, 'sess-contract-1');
         assert.equal(parsedAsk.response, 'Contract OK');
         assert.equal(typeof parsedAsk.jobId, 'string');
+        assert.deepEqual(parsedAsk.attribution, { expectedVendor: 'stub-vendor' });
+        assert.equal(Object.prototype.hasOwnProperty.call(parsedAsk, 'usage'), false);
+
+        const diagRes = await legacy.request('tools/call', {
+          name: 'parley_job_status',
+          arguments: { jobId: parsedAsk.jobId, waitMs: 0, diagnostics: true },
+        });
+        assert.equal(diagRes.result.isError, false);
+        const parsedDiag = parseJobToolText(diagRes.result.content[0].text);
+        assert.equal(Object.prototype.hasOwnProperty.call(parsedDiag, 'usage'), false);
+        assert.deepEqual(parsedDiag.attribution, { expectedVendor: 'stub-vendor' });
 
         // Runtime-enforced XOR contract on parley_job_status (neither and both must fail cleanly)
         const xorNeither = await legacy.request('tools/call', {
@@ -453,6 +462,7 @@ describe('Parley public compatibility contracts', () => {
         assert.equal(parsedBatch.total, 1);
         assert.equal(parsedBatch.completed, 1);
         assert.equal(parsedBatch.jobs[0].jobId, parsedAsk.jobId);
+        assert.equal(Object.prototype.hasOwnProperty.call(parsedBatch.jobs[0], 'usage'), false);
       } finally {
         legacy.close();
       }
@@ -477,6 +487,8 @@ describe('Parley public compatibility contracts', () => {
         const parsedAsk = parseJobToolText(askRes.result.content[0].text);
         assert.equal(parsedAsk.status, 'completed');
         assert.equal(parsedAsk.response, 'Contract OK');
+        assert.deepEqual(parsedAsk.attribution, { expectedVendor: 'stub-vendor' });
+        assert.equal(Object.prototype.hasOwnProperty.call(parsedAsk, 'usage'), false);
 
         // In MCP 2026-07-28, tool input validation errors return result.isError=true rather than JSON-RPC -32602.
         const xorNeither = await modern.request('tools/call', {
@@ -571,6 +583,9 @@ describe('Parley public compatibility contracts', () => {
       assert.equal(report.registration.status, 'uninstalled');
       assert.equal(typeof report.mcpSmokeTest.ok, 'boolean');
       assert.equal(Array.isArray(report.providers), true);
+      if (report.config) {
+        assert.equal(Object.prototype.hasOwnProperty.call(report.config, 'reportUsage'), false);
+      }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

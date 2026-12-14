@@ -140,7 +140,7 @@ describe('JobManager', () => {
     assert.equal(completed.status, 'completed');
     assert.equal(completed.response, 'Deep reasoning result');
     assert.equal(completed.timings, undefined);
-    assert.deepEqual(completed.usage, { input_tokens: 10, output_tokens: 5 });
+    assert.equal(Object.prototype.hasOwnProperty.call(completed, 'usage'), false);
     assert.equal(completed.warnings, undefined);
   });
 
@@ -315,7 +315,7 @@ describe('JobManager', () => {
 
     const compactDone = await jobs.getStatus(running.jobId);
     assert.equal(compactDone.timings, undefined);
-    assert.deepEqual(compactDone.usage, { input_tokens: 1, output_tokens: 1 });
+    assert.equal(Object.prototype.hasOwnProperty.call(compactDone, 'usage'), false);
     assert.equal(compactDone.stats, undefined);
     assert.equal(compactDone.stderrTail, undefined);
   });
@@ -483,11 +483,11 @@ describe('JobManager', () => {
 
     assert.equal(compact.status, 'completed');
     assert.deepEqual(compact.warnings, ['Deprecated model alias']);
-    assert.deepEqual(compact.usage, { input_tokens: 4, output_tokens: 2 });
+    assert.equal(Object.prototype.hasOwnProperty.call(compact, 'usage'), false);
     assert.equal(compact.timings, undefined);
   });
 
-  it('omits compact usage when reportUsage is disabled or usage is unknown, but keeps it under diagnostics', async () => {
+  it('omits usage from completed snapshots (both compact and diagnostics) even when a parser emits usage', async () => {
     const finishOk = ({ finish }) => {
       finish({
         exitCode: 0,
@@ -500,28 +500,17 @@ describe('JobManager', () => {
     };
     const invocation = { command: 'mock', args: [], cwd: '/workspace/example', mode: 'read-only' };
 
-    const disabled = new JobManager({ reportUsage: false, spawnFn: createFakeSpawner(finishOk) });
-    const quiet = await disabled.startJob({ provider: createMockProvider(), action: 'ask', invocation });
-    assert.equal(quiet.status, 'completed');
-    assert.equal(quiet.usage, undefined);
-    const quietDiag = await disabled.getStatus(quiet.jobId, { diagnostics: true });
-    assert.deepEqual(quietDiag.usage, { input_tokens: 10, output_tokens: 5 });
-
-    const noUsageProvider = {
-      ...createMockProvider(),
-      parseOutput() {
-        return { ok: true, sessionId: null, response: 'ok', usage: null, warnings: [], error: null };
-      },
-    };
-    const enabled = new JobManager({ spawnFn: createFakeSpawner(finishOk) });
-    const unknown = await enabled.startJob({ provider: noUsageProvider, action: 'ask', invocation });
-    assert.equal(unknown.status, 'completed');
-    assert.equal(Object.prototype.hasOwnProperty.call(unknown, 'usage'), false);
-    const unknownDiag = await enabled.getStatus(unknown.jobId, { diagnostics: true });
-    assert.equal(unknownDiag.usage, null);
+    const jobs = new JobManager({ spawnFn: createFakeSpawner(finishOk) });
+    const done = await jobs.startJob({ provider: createMockProvider(), action: 'ask', invocation });
+    assert.equal(done.status, 'completed');
+    assert.equal(Object.prototype.hasOwnProperty.call(done, 'usage'), false);
+    const diag = await jobs.getStatus(done.jobId, { diagnostics: true });
+    assert.equal(Object.prototype.hasOwnProperty.call(diag, 'usage'), false);
+    const batch = await jobs.getBatchStatus([done.jobId], { diagnostics: true, waitMs: 0 });
+    assert.equal(Object.prototype.hasOwnProperty.call(batch.jobs[0], 'usage'), false);
   });
 
-  it('records invocation attribution, keeps confirmed identity null unless the parser proves it, and gates it on non-completed snapshots', async () => {
+  it('records expectedVendor and optional requestedModel attribution without confirmed* fields and gates it on non-completed snapshots', async () => {
     const invocation = {
       command: 'mock',
       args: [],
@@ -555,9 +544,7 @@ describe('JobManager', () => {
     const runningDiag = await jobs.getStatus(running.jobId, { diagnostics: true });
     assert.deepEqual(runningDiag.attribution, {
       expectedVendor: 'examplevendor',
-      confirmedVendor: null,
       requestedModel: 'example-model',
-      confirmedModel: null,
     });
 
     finishLater();
@@ -565,54 +552,49 @@ describe('JobManager', () => {
     assert.equal(done.status, 'completed');
     assert.deepEqual(done.attribution, {
       expectedVendor: 'examplevendor',
-      confirmedVendor: null,
       requestedModel: 'example-model',
-      confirmedModel: null,
     });
 
-    const confirmingProvider = {
-      ...createMockProvider(),
-      parseOutput() {
-        return {
-          ok: true,
-          sessionId: null,
-          response: 'confirmed',
-          usage: null,
-          confirmedVendor: 'examplevendor',
-          confirmedModel: 'example-model-2026',
-          warnings: [],
-          error: null,
-        };
-      },
-    };
-    const confirmJobs = new JobManager({
+    const immediateJobs = new JobManager({
       spawnFn: createFakeSpawner(({ finish }) => {
         finish({ exitCode: 0, signal: null, cancelled: false, stdout: '{}', stderr: '', error: null });
       }),
     });
-    const confirmed = await confirmJobs.startJob({ provider: confirmingProvider, action: 'ask', invocation });
-    assert.equal(confirmed.attribution.confirmedVendor, 'examplevendor');
-    assert.equal(confirmed.attribution.confirmedModel, 'example-model-2026');
 
-    const unattributed = await confirmJobs.startJob({
+    // Stock route without explicit model omits requestedModel; cleared expectedVendor stays null.
+    const stock = await immediateJobs.startJob({
       provider: createMockProvider(),
+      action: 'ask',
+      invocation: {
+        command: 'mock',
+        args: [],
+        cwd: '/workspace/example',
+        mode: 'read-only',
+        attribution: { expectedVendor: 'examplevendor', requestedModel: null },
+      },
+    });
+    assert.deepEqual(stock.attribution, { expectedVendor: 'examplevendor' });
+    assert.equal(Object.prototype.hasOwnProperty.call(stock.attribution, 'requestedModel'), false);
+
+    const redirected = await immediateJobs.startJob({
+      provider: { ...createMockProvider(), defaultVendor: 'examplevendor' },
+      action: 'ask',
+      invocation: {
+        command: 'mock',
+        args: [],
+        cwd: '/workspace/example',
+        mode: 'read-only',
+        attribution: { expectedVendor: null },
+      },
+    });
+    assert.deepEqual(redirected.attribution, { expectedVendor: null });
+
+    const unattributed = await immediateJobs.startJob({
+      provider: { ...createMockProvider(), defaultVendor: 'examplevendor' },
       action: 'ask',
       invocation: { command: 'mock', args: [], cwd: '/workspace/example', mode: 'read-only' },
     });
     assert.equal(Object.prototype.hasOwnProperty.call(unattributed, 'attribution'), false);
-
-    // Parser-confirmed identity is preserved even when the invocation carried no hints.
-    const confirmedOnly = await confirmJobs.startJob({
-      provider: confirmingProvider,
-      action: 'ask',
-      invocation: { command: 'mock', args: [], cwd: '/workspace/example', mode: 'read-only' },
-    });
-    assert.deepEqual(confirmedOnly.attribution, {
-      expectedVendor: null,
-      confirmedVendor: 'examplevendor',
-      requestedModel: null,
-      confirmedModel: 'example-model-2026',
-    });
   });
 
   it('supports getBatchStatus concurrent waiting, order/duplicate preservation, fail-fast errors, and signal cleanup', async () => {

@@ -234,7 +234,7 @@ describe('Parley MCP server (in-process transport)', () => {
       assert.equal(providersPayload.maxDelegationDepth, 1);
       assert.equal(providersPayload.delegationAllowed, true);
       assert.equal(providersPayload.preferredRuntime, 'host-native');
-      assert.equal(providersPayload.reportUsage, true);
+      assert.equal(Object.prototype.hasOwnProperty.call(providersPayload, 'reportUsage'), false);
       assert.equal(providersPayload.providers[0].defaultVendor, null);
 
       // Ask -> read-only session
@@ -1329,7 +1329,7 @@ describe('Parley MCP server (in-process transport)', () => {
       assert.ok(firstSep > 0);
       const headerJson = JSON.parse(mdRawText.slice(0, firstSep));
       assert.equal(Object.prototype.hasOwnProperty.call(headerJson, 'response'), false);
-      assert.deepEqual(headerJson.usage, { input_tokens: 12, output_tokens: 8 });
+      assert.equal(Object.prototype.hasOwnProperty.call(headerJson, 'usage'), false);
       assert.equal(headerJson.timings, undefined);
       assert.equal(headerJson.stats, undefined);
       assert.equal(mdRawText.slice(firstSep + 2), mdBody);
@@ -1347,14 +1347,14 @@ describe('Parley MCP server (in-process transport)', () => {
       assert.equal(parsedEmpty.status, 'completed');
       assert.equal(parsedEmpty.response, '');
 
-      // diagnostics: true adds timings/stats (usage stays present)
+      // diagnostics: true adds timings/stats without emitting usage
       const diagResp = await client.request('tools/call', {
         name: 'parley_job_status',
         arguments: { jobId: parsedMd.jobId, diagnostics: true },
       });
       const diagParsed = parseJobToolText(diagResp.result.content[0].text);
       assert.equal(diagParsed.response, mdBody);
-      assert.deepEqual(diagParsed.usage, { input_tokens: 12, output_tokens: 8 });
+      assert.equal(Object.prototype.hasOwnProperty.call(diagParsed, 'usage'), false);
       assert.equal(typeof diagParsed.timings.closeMs, 'number');
       assert.deepEqual(diagParsed.stats, { turnCompleted: true });
 
@@ -1532,7 +1532,7 @@ describe('Parley MCP server (in-process transport)', () => {
     }
   });
 
-  it('surfaces trusted routing/usage preferences and provider defaultVendor, and honors reportUsage=false end-to-end', async () => {
+  it('surfaces trusted routing preferences and provider defaultVendor while omitting reportUsage and token usage end-to-end', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-identity-'));
     const registry = new ProviderRegistry({ defaultProvider: 'stub' });
     registry.register({ ...createStubProvider([]), defaultVendor: 'examplevendor' });
@@ -1554,7 +1554,7 @@ describe('Parley MCP server (in-process transport)', () => {
     });
 
     const client = createInProcessClient({
-      config: { ...DEFAULT_CONFIG, preferredRuntime: 'external', reportUsage: false },
+      config: { ...DEFAULT_CONFIG, preferredRuntime: 'external' },
       registry,
       depth: 0,
       checkGitRepo: async () => true,
@@ -1584,7 +1584,7 @@ describe('Parley MCP server (in-process transport)', () => {
       const providersResp = await client.request('tools/call', { name: 'parley_providers', arguments: {} });
       const payload = JSON.parse(providersResp.result.content[0].text);
       assert.equal(payload.preferredRuntime, 'external');
-      assert.equal(payload.reportUsage, false);
+      assert.equal(Object.prototype.hasOwnProperty.call(payload, 'reportUsage'), false);
       const byId = Object.fromEntries(payload.providers.map((p) => [p.id, p]));
       assert.equal(byId.stub.defaultVendor, 'examplevendor');
       assert.equal(byId.stub.authStatus, 'unknown');
@@ -1597,20 +1597,18 @@ describe('Parley MCP server (in-process transport)', () => {
 
       const askResp = await client.request('tools/call', {
         name: 'parley_ask',
-        arguments: { cwd: tmpDir, prompt: 'Quiet usage' },
+        arguments: { cwd: tmpDir, prompt: 'No usage' },
       });
       const askData = parseJobToolText(askResp.result.content[0].text);
       assert.equal(askData.status, 'completed');
-      assert.equal(askData.usage, undefined);
+      assert.equal(Object.prototype.hasOwnProperty.call(askData, 'usage'), false);
 
       const diagResp = await client.request('tools/call', {
         name: 'parley_job_status',
         arguments: { jobId: askData.jobId, diagnostics: true },
       });
-      assert.deepEqual(parseJobToolText(diagResp.result.content[0].text).usage, {
-        input_tokens: 5,
-        output_tokens: 3,
-      });
+      const diagData = parseJobToolText(diagResp.result.content[0].text);
+      assert.equal(Object.prototype.hasOwnProperty.call(diagData, 'usage'), false);
     } finally {
       client.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });

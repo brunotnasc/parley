@@ -58,9 +58,9 @@ A recursion or policy block must never become a reason to route around Parley's 
 
 A vendor qualifies only on trusted route evidence, evaluated at both gates:
 
-- **External route, before dispatch:** the adapter's `defaultVendor` from `parley_providers` qualifies **only if** the planned call introduces no redirecting settings (no custom `profile`, and no provider or endpoint overrides in call parameters or Parley config) and Parley config does not set a custom provider `command`. `defaultVendor` is the stock expectation; it does not see redirects inside the user's private CLI config files, which Parley does not parse (a documented blind spot).
-- **Host-native route, before dispatch:** a documented or verified host guarantee of the seat's vendor and of its read-only, fresh-context isolation. Opaque aliases do not qualify. Host-native seats have no MCP job `attribution`, so the Chair carries that pre-dispatch host evidence (plus any model identity the host reports) forward as the seat's vendor evidence at synthesis.
-- **At synthesis (external seats):** reconcile with each completed job's `attribution`. Use `confirmedVendor` when present (and re-check distinctness if it differs from the plan); otherwise use `expectedVendor`. A seat whose vendor is `null`/unknown — including an `expectedVendor` cleared because a redirect was detected — or that duplicates another seat's vendor does **not** count toward the quorum.
+- **External route, before dispatch:** the adapter's `defaultVendor` from `parley_providers` reflects the configured route expectation (already cleared to `null` when Parley config sets a custom provider `command`, `profile`, or redirecting provider/endpoint override) and qualifies **only if** it is non-null and the planned call introduces no redirecting parameters (such as a custom `profile`). `defaultVendor` is a stock-route expectation; it does not see redirects inside the user's private CLI config files, which Parley does not parse (a documented blind spot).
+- **Host-native route, before dispatch:** a documented or verified host guarantee of the seat's vendor and of its read-only, fresh-context isolation. Opaque aliases do not qualify. Host-native seats have no MCP job `attribution`, so the Chair carries that pre-dispatch host evidence forward as the seat's vendor evidence at synthesis.
+- **At synthesis (external seats):** reconcile with each completed job's `attribution.expectedVendor`. A seat whose `expectedVendor` is `null`/unknown — including one cleared because a redirect was detected — or that duplicates another seat's vendor does **not** count toward the quorum.
 
 ### Routing Rule (shared with `parley`)
 
@@ -88,13 +88,13 @@ Seat routes are chosen with the same precedence in both the council and direct c
 - Skipped when seats already converge. Triggered only when seats materially disagree or surface non-overlapping risks that could change the decision.
 - **Equal standing:** every affected seat receives a concise summary of the opposing claim or blind spot and responds by resuming its own read-only session. If a seat cannot resume, the Chair discloses that and skips a one-sided rebuttal.
 - When resuming an external seat, replay the concrete route recorded from its first turn: the same `provider`, plus any `model`, `reasoningEffort`, and `profile` that turn used. Otherwise the CLI may resume on its default provider, profile, or model and fail to find the thread or answer from a different backend.
-- Capped at **one round** by default to bound latency and token usage.
+- Capped at **one round** by default to bound latency and overhead.
 
 ### Round 3 — Chair Synthesis
 
 Recount the completed answers, then present a concise, attributed synthesis:
 
-1. **Council Roster & Lens:** Rubric lens, whether Round 2 ran, and for every seat its **Vendor**, **Model** (requested vs. confirmed), **Runtime**, **Round 1 Context**, **Round 2** participation, and **token usage** when available.
+1. **Council Roster & Lens:** Rubric lens, whether Round 2 ran, and for every seat its **Vendor**, **Runtime**, **Route Evidence** (for example `stock-route expectation` or `verified host inheritance`), **Round 1 Context**, and **Round 2** participation (mentioning a requested model only when explicitly specified or relevant).
 2. **Consensus:** Findings and recommendations independently shared across seats.
 3. **Key Disagreements & Trade-offs:** Material differences and distinct blind spots, attributed by seat.
 4. **Recommended Decision & Next Steps:** Chair decision, decisive trade-off, and immediate next step. If a critical constraint from the main conversation was omitted from the frozen envelope, disclose it transparently (or rerun affected questions with that constraint visible to all seats).
@@ -108,12 +108,11 @@ Recount the completed answers, then present a concise, attributed synthesis:
 
 ## Identity Integrity & Attribution
 
-Attribution distinguishes what was *requested or expected* from what was *confirmed*:
+Attribution records only real route evidence without fabricating confirmation placeholders:
 
-- **Expected vendor** comes from an adapter's `defaultVendor` and is cleared to `null` when the known invocation inputs could redirect the CLI: a nonblank profile, a model provider other than the exact stock ID, or a recognized provider/endpoint override. This is a conservative check of known settings, not comprehensive redirect detection. Parley does not parse ambient settings inside a user's private CLI config files, so a redirect configured there is a documented blind spot.
-- **Requested model** is the explicit model selection Parley passed; **confirmed vendor/model** are filled only from runtime-emitted evidence and are `null` when the CLI reports none. Never promote an expected or inherited identity to *confirmed*, and never treat a model's self-report as evidence.
+- **Expected vendor** comes from an adapter's redirect-aware check (surfaced as `defaultVendor` in `parley_providers` and `attribution.expectedVendor` on completed jobs) and is cleared to `null` when known settings could redirect the CLI: a custom provider `command`, a nonblank `profile`, a model provider other than the exact stock ID, or a recognized provider/endpoint override. This is a conservative check of known settings, not comprehensive redirect detection. Parley does not parse ambient settings inside a user's private CLI config files, so a redirect configured there is a documented blind spot.
+- **Requested model** (`attribution.requestedModel`) is emitted only when Parley explicitly passes a model selection. Never promote an expected or inherited identity to confirmed proof of the upstream model, and never treat a model's self-report as evidence.
 - **Opaque aliases** (such as a host's `pro`/`flash` tiers) cannot fill a vendor slot without a verified vendor guarantee for that route. A documented vendor guarantee can suffice even when the exact model revision is unavailable.
-- **Usage:** report per-seat token usage when the job result includes it. `reportUsage` is a server-side output filter: completed results include compact `usage` when it is known and `reportUsage` is not `false`, and completed results under `diagnostics: true` always include it (`null` when unknown). It has no effect on routing. Never infer cost or remaining quota from token counts.
 
 ## Host Binding
 

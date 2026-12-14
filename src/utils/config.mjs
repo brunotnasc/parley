@@ -20,7 +20,6 @@ export const DEFAULT_CONFIG = Object.freeze({
   maxBufferedLines: 200,
   maxDelegationDepth: 1,
   preferredRuntime: 'host-native',
-  reportUsage: true,
   worktreeRoot: null,
   worktreeWarnThreshold: 10,
   providers: Object.freeze({
@@ -144,13 +143,6 @@ function validatePreferredRuntime(value) {
     throw new Error(
       `Parley config \`preferredRuntime\` must be one of: ${VALID_PREFERRED_RUNTIMES.join(', ')}.`,
     );
-  }
-  return value;
-}
-
-function validateReportUsage(value) {
-  if (typeof value !== 'boolean') {
-    throw new Error('Parley config `reportUsage` must be a boolean.');
   }
   return value;
 }
@@ -383,7 +375,10 @@ export function loadConfig(options = {}) {
     }
   }
 
-  const merged = deepMerge(DEFAULT_CONFIG, userOverrides);
+  const { reportUsage: _ignoredLegacyReportUsage, ...merged } = deepMerge(
+    DEFAULT_CONFIG,
+    userOverrides,
+  );
   const maxWaitMs = clampPositiveInt(merged.maxWaitMs, DEFAULT_CONFIG.maxWaitMs, 1_000, 3_600_000);
   const defaultWaitMs = clampPositiveInt(
     merged.defaultWaitMs,
@@ -411,7 +406,6 @@ export function loadConfig(options = {}) {
   );
   const maxDelegationDepth = validateMaxDelegationDepth(merged.maxDelegationDepth);
   const preferredRuntime = validatePreferredRuntime(merged.preferredRuntime);
-  const reportUsage = validateReportUsage(merged.reportUsage);
   const worktreeRoot = validateWorktreeRoot(merged.worktreeRoot, worktreeAnchor);
   const worktreeWarnThreshold = validateWorktreeWarnThreshold(merged.worktreeWarnThreshold);
 
@@ -424,7 +418,6 @@ export function loadConfig(options = {}) {
     maxBufferedLines,
     maxDelegationDepth,
     preferredRuntime,
-    reportUsage,
     worktreeRoot,
     worktreeWarnThreshold,
     meta: {

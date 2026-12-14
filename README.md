@@ -29,7 +29,7 @@ Once the plugin is enabled, you stay in your primary coding agent (such as **Ant
 2. **Freeze one neutral prompt:** Your live conversation acts as a neutral **Chair**, framing the problem and constraints once without signaling a preferred answer.
 3. **Parallel blind pass (Round 1):** The Chair dispatches independent, read-only, fresh-context seats simultaneously using that exact prompt, so no seat sees the prior conversation or peer replies.
 4. **Optional cross-examination (Round 2):** If seats materially disagree or surface different risks, each is resumed with a brief summary of the opposing view (capped at 1 round).
-5. **Chair synthesis (Round 3):** You receive a compact, attributed summary — **Council Roster** (vendor, requested vs. confirmed model, runtime, token usage when available), **Consensus**, **Key Disagreements & Trade-offs**, and a **Recommended Decision**. If a seat is lost mid-run and fewer than two vendors remain, results are reported as individual consultations rather than a council.
+5. **Chair synthesis (Round 3):** You receive a compact, attributed summary — **Council Roster** (vendor, runtime, and route evidence), **Consensus**, **Key Disagreements & Trade-offs**, and a **Recommended Decision**. If a seat is lost mid-run and fewer than two vendors remain, results are reported as individual consultations rather than a council.
 
 ### 3. Native Code Review & Explicit Worktree Edits (`parley` skill)
 
@@ -104,12 +104,11 @@ By default, Parley inherits each provider CLI's native configuration (such as `~
 
 Per-call tool parameters override `~/.parley/config.json`, which overrides the provider CLI's native defaults. Local development checkouts (`--link`) fall back to `<installRoot>/local/config.json` only when `~/.parley/config.json` does not exist; legacy clone users moving to staged installs can pass `--migrate-config` to `setup` to copy `local/config.json` into `~/.parley/config.json`.
 
-### Routing & Reporting Preferences
+### Routing & Worktree Preferences
 
 | Setting | Values | Default | Purpose |
 | :--- | :--- | :--- | :--- |
 | `preferredRuntime` | `"host-native"`, `"external"` | `"host-native"` | Tie-breaker when the same vendor is reachable both inside the host and through an external CLI. Explicit requests ("use Codex CLI", "use separate runtimes") take precedence among eligible routes, but never override delegation policy, safety, or the runtime that owns an existing thread. Parley only *surfaces* this value via `parley_providers`; host skills apply it. |
-| `reportUsage` | `true`, `false` | `true` | Server-side output filter: include compact token usage in completed job results so skills can show per-seat usage. Set `false` to save a few tokens per result (`diagnostics: true` on a completed job still returns usage). Cost and remaining quota are never inferred. |
 | `worktreeRoot` | Path string or `null` | `null` | Base directory for Parley-managed detached Git worktrees. When `null`, defaults outside both inspected workspaces and Parley releases (`%LOCALAPPDATA%\parley\worktrees` on Windows; `${XDG_STATE_HOME:-~/.local/state}/parley/worktrees` on macOS/Linux). Relative paths resolve against `~/.parley` when loaded from `~/.parley/config.json` (or `<installRoot>` otherwise); drive-relative Windows paths are rejected. |
 | `worktreeWarnThreshold` | Non-negative integer | `10` | Emits a non-fatal warning when newly creating a worktree if more than this many Parley-managed worktrees exist under `worktreeRoot`. Set `0` to disable warnings. |
 
@@ -119,7 +118,7 @@ Per-call tool parameters override `~/.parley/config.json`, which overrides the p
 
 | Tool | Mode | Purpose |
 | :--- | :--- | :--- |
-| `parley_providers` | Local check | Lists registered providers (with `defaultVendor`), CLI versions, availability, capabilities, delegation status, and the trusted `preferredRuntime` / `reportUsage` settings. |
+| `parley_providers` | Local check | Lists registered providers (with `defaultVendor`), CLI versions, availability, capabilities, delegation status, and the trusted `preferredRuntime` setting. |
 | `parley_ask` | Read-only | Initial consultation with an external provider; returns `sessionId` + `response` (or `jobId`). |
 | `parley_resume` | Read-only | Continues a prior provider thread (`sessionId`) in read-only mode for follow-ups or council rebuttals. |
 | `parley_review` | Read-only | Runs native code review (`uncommitted`, `base`, or `commit` scope). |
@@ -168,8 +167,9 @@ Parley follows Semantic Versioning with explicit pre-`1.0` rules: **`0.Y.PATCH`*
 - [Agent Council Protocol](docs/council-protocol.md)
 - [Security & Isolation Model](docs/security.md)
 - [Compatibility & Versioning Policy](docs/compatibility.md)
+- [Security Policy](SECURITY.md)
 - [Changelog](CHANGELOG.md)
-- [Contributing & Local Development](CONTRIBUTING.md)
+- [Reporting issues and local development](CONTRIBUTING.md)
 
 ## License
 

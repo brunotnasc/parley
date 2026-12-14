@@ -1,0 +1,84 @@
+name: Bug report
+description: Report a reproducible bug in Parley
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! For security vulnerabilities, please use [Private Vulnerability Reporting](https://github.com/brunotnasc/parley/security/advisories/new) instead of a public issue.
+
+  - type: input
+    id: version
+    attributes:
+      label: Parley version
+      description: Output of `parley --version` or `npx @brunotnasc/parley --version`.
+      placeholder: "0.1.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: node-version
+    attributes:
+      label: Node.js version
+      description: Output of `node --version` (Parley requires Node.js >= 24.0.0).
+      placeholder: "v24.18.0"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: install-mode
+    attributes:
+      label: Installation mode
+      options:
+        - npx (@brunotnasc/parley setup)
+        - Global npm install (npm i -g @brunotnasc/parley)
+        - Local checkout (node scripts/setup.mjs --link)
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps
+      description: Minimal commands, MCP tool inputs, or prompt steps to reproduce the issue.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen.
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: What actually happened, including relevant error messages.
+    validations:
+      required: true
+
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Redacted `parley doctor --json` excerpt (optional)
+      description: |
+        Optional — helpful when diagnosing setup or launcher issues, though not required if packaging/setup prevented doctor from running.
+        **Important:** `parley doctor --json` includes absolute local paths. Before pasting, remove usernames, private local paths, prompts, and any credentials.
+      render: json
+    validations:
+      required: false
