@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,9 +7,11 @@ import { describe, it } from 'node:test';
 import {
   inspectRegistrationReceipt,
   normalizePathKey,
+  normalizeRegistryOwnerKey,
   parseSetupArgs,
   REGISTRATION_SCHEMA_VERSION,
   runSetup,
+  toForwardSlashPath,
 } from '../scripts/setup.mjs';
 
 function createTempRepoFixture() {
@@ -447,6 +450,438 @@ describe('scripts/setup.mjs', () => {
       assert.equal(uninstalled.removedEntry, true);
       assert.equal(uninstalled.deletedReceipt, true);
       assert.equal(uninstalled.deletedReleases, true);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a second plugins.json registry from claiming an owned Parley home and preserves releases on malformed or ownerless receipts', () => {
+    const { tmpDir, repoRoot, pluginDir, homedir, pluginsJsonPath } = createTempRepoFixture();
+    try {
+      // 1. Register primary registry A.
+      const installed = runSetup({
+        repoRoot,
+        homedir,
+        pluginsJsonPath,
+        nodeExecPath: '/usr/local/bin/node',
+        nodeVersion: 'v24.18.0',
+        platform: 'linux',
+        env: { PATH: '' },
+        log: () => {},
+      });
+      const receiptBefore = fs.readFileSync(installed.receiptPath, 'utf8');
+      const registryABefore = fs.readFileSync(pluginsJsonPath, 'utf8');
+
+      // 2. Attempting setup against a different registry B (staged, --link, or --dry-run) must fail BEFORE mutating anything.
+      const otherPluginsJson = path.join(tmpDir, 'other', 'plugins.json');
+      for (const extraOpts of [{}, { link: true }, { dryRun: true }]) {
+        assert.throws(
+          () =>
+            runSetup({
+              repoRoot,
+              homedir,
+              pluginsJsonPath: otherPluginsJson,
+              nodeExecPath: '/usr/local/bin/node',
+              nodeVersion: 'v24.18.0',
+              platform: 'linux',
+              env: { PATH: '' },
+              log: () => {},
+              ...extraOpts,
+            }),
+          /already registered to/,
+        );
+      }
+      assert.equal(fs.existsSync(otherPluginsJson), false);
+      assert.equal(fs.existsSync(path.join(pluginDir, 'mcp_config.json')), false);
+      assert.equal(fs.readFileSync(installed.receiptPath, 'utf8'), receiptBefore);
+      assert.equal(fs.readFileSync(pluginsJsonPath, 'utf8'), registryABefore);
+
+      // 3. Uninstalling against a POPULATED registry B (carrying a copied linked entry while A owns a linked checkout)
+      //    must remove B's entry without deleting A's active repo mcp_config.json, receipt, or releases.
+      const repoMcp = path.join(pluginDir, 'mcp_config.json');
+      fs.writeFileSync(repoMcp, '{"mcpServers":{}}\n', 'utf8');
+      fs.mkdirSync(path.dirname(otherPluginsJson), { recursive: true });
+      fs.writeFileSync(
+        otherPluginsJson,
+        JSON.stringify({ entries: [{ path: path.join(repoRoot, 'hosts', 'antigravity', 'plugins') }] }),
+        'utf8',
+      );
+      const otherUninstall = runSetup({
+        repoRoot,
+        homedir,
+        pluginsJsonPath: otherPluginsJson,
+        link: true,
+        uninstall: true,
+        nodeVersion: 'v24.18.0',
+        platform: 'linux',
+        log: () => {},
+      });
+      assert.equal(otherUninstall.removedEntry, true);
+      assert.equal(otherUninstall.deletedReceipt, false);
+      assert.equal(otherUninstall.deletedReleases, false);
+      assert.equal(otherUninstall.deletedMcpConfig, false);
+      assert.equal(fs.existsSync(repoMcp), true);
+      assert.equal(fs.existsSync(installed.receiptPath), true);
+      assert.equal(fs.existsSync(installed.releaseDir), true);
+      fs.rmSync(otherPluginsJson, { force: true });
+      fs.rmSync(repoMcp, { force: true });
+
+      // 4. Corrupt JSON receipt: setup must fail closed, and uninstall on default registry must NOT delete receipt or releases.
+      fs.writeFileSync(installed.receiptPath, '{ broken json', 'utf8');
+      assert.throws(
+        () =>
+          runSetup({
+            repoRoot,
+            homedir,
+            pluginsJsonPath,
+            nodeExecPath: '/usr/local/bin/node',
+            nodeVersion: 'v24.18.0',
+            platform: 'linux',
+            env: { PATH: '' },
+            log: () => {},
+          }),
+        /registration receipt.*malformed/i,
+      );
+      const corruptUninstall = runSetup({
+        repoRoot,
+        homedir,
+        pluginsJsonPath,
+        uninstall: true,
+        nodeVersion: 'v24.18.0',
+        platform: 'linux',
+        log: () => {},
+      });
+      assert.equal(corruptUninstall.removedEntry, true);
+      assert.equal(corruptUninstall.deletedReceipt, false);
+      assert.equal(corruptUninstall.deletedReleases, false);
+      assert.ok(corruptUninstall.leftoverPaths.includes(installed.receiptPath));
+      assert.ok(corruptUninstall.leftoverPaths.includes(path.join(homedir, '.parley', 'releases')));
+      assert.equal(fs.existsSync(installed.receiptPath), true);
+      assert.equal(fs.existsSync(installed.releaseDir), true);
+
+      // 5. Ownerless or relative-path v1 receipt: classified as corrupt, rejected by setup,
+      //    and never grants release cleanup authority even when invoked from a matching cwd.
+      const prevCwd = process.cwd();
+      try {
+        process.chdir(path.dirname(pluginsJsonPath));
+        for (const badReceipt of [
+          { schemaVersion: 1 },
+          { schemaVersion: 1, pluginsJsonPath: path.basename(pluginsJsonPath) },
+          { schemaVersion: 1, pluginsJsonPath: 'C:plugins.json' },
+        ]) {
+          fs.writeFileSync(installed.receiptPath, JSON.stringify(badReceipt), 'utf8');
+          assert.equal(inspectRegistrationReceipt(installed.receiptPath).status, 'corrupt');
+          assert.throws(
+            () =>
+              runSetup({
+                repoRoot,
+                homedir,
+                pluginsJsonPath,
+                nodeExecPath: '/usr/local/bin/node',
+                nodeVersion: 'v24.18.0',
+                platform: 'linux',
+                env: { PATH: '' },
+                log: () => {},
+              }),
+            /missing a valid absolute pluginsJsonPath/i,
+          );
+          const badUninstall = runSetup({
+            repoRoot,
+            homedir,
+            pluginsJsonPath,
+            uninstall: true,
+            nodeVersion: 'v24.18.0',
+            platform: 'linux',
+            log: () => {},
+          });
+          assert.equal(badUninstall.deletedReceipt, false);
+          assert.equal(badUninstall.deletedReleases, false);
+          assert.equal(fs.existsSync(installed.receiptPath), true);
+          assert.equal(fs.existsSync(installed.releaseDir), true);
+        }
+      } finally {
+        process.chdir(prevCwd);
+      }
+
+      // 6. After restoring A's valid receipt and uninstalling A cleanly, test interrupted first install
+      //    (receipt persisted before plugins.json write fails): B cannot hijack, A retry succeeds.
+      fs.writeFileSync(installed.receiptPath, receiptBefore, 'utf8');
+      const cleanA = runSetup({
+        repoRoot,
+        homedir,
+        pluginsJsonPath,
+        uninstall: true,
+        nodeVersion: 'v24.18.0',
+        platform: 'linux',
+        log: () => {},
+      });
+      assert.equal(cleanA.deletedReceipt, true);
+      assert.equal(cleanA.deletedReleases, true);
+
+      assert.throws(
+        () =>
+          runSetup({
+            repoRoot,
+            homedir,
+            pluginsJsonPath,
+            nodeExecPath: '/usr/local/bin/node',
+            nodeVersion: 'v24.18.0',
+            platform: 'linux',
+            env: { PATH: '' },
+            log: () => {},
+            _writeJsonAtomic: (target, data) => {
+              if (path.resolve(target) === path.resolve(pluginsJsonPath)) {
+                throw new Error('Injected plugins.json write failure');
+              }
+              fs.mkdirSync(path.dirname(target), { recursive: true });
+              fs.writeFileSync(target, `${JSON.stringify(data, null, 2)}\n`, 'utf8');
+            },
+          }),
+        /Injected plugins\.json write failure/,
+      );
+      assert.equal(fs.existsSync(installed.receiptPath), true);
+
+      // Registry B cannot claim the home after A's interrupted first install.
+      assert.throws(
+        () =>
+          runSetup({
+            repoRoot,
+            homedir,
+            pluginsJsonPath: otherPluginsJson,
+            nodeExecPath: '/usr/local/bin/node',
+            nodeVersion: 'v24.18.0',
+            platform: 'linux',
+            env: { PATH: '' },
+            log: () => {},
+          }),
+        /already registered to/,
+      );
+
+      // Retrying with registry A recovers cleanly, then uninstalling A lets B register.
+      const recoveredA = runSetup({
+        repoRoot,
+        homedir,
+        pluginsJsonPath,
+        nodeExecPath: '/usr/local/bin/node',
+        nodeVersion: 'v24.18.0',
+        platform: 'linux',
+        env: { PATH: '' },
+        log: () => {},
+      });
+      assert.equal(recoveredA.action, 'install');
+      runSetup({
+        repoRoot,
+        homedir,
+        pluginsJsonPath,
+        uninstall: true,
+        nodeVersion: 'v24.18.0',
+        platform: 'linux',
+        log: () => {},
+      });
+
+      const installedB = runSetup({
+        repoRoot,
+        homedir,
+        pluginsJsonPath: otherPluginsJson,
+        nodeExecPath: '/usr/local/bin/node',
+        nodeVersion: 'v24.18.0',
+        platform: 'linux',
+        env: { PATH: '' },
+        log: () => {},
+      });
+      assert.equal(installedB.action, 'install');
+      assert.equal(fs.existsSync(otherPluginsJson), true);
+
+      // 7. Windows UNC paths survive toForwardSlashPath serialization round-trip in inspectRegistrationReceipt.
+      const uncReceiptPath = path.join(tmpDir, 'unc-receipt.json');
+      const serializedUnc = toForwardSlashPath('\\\\fileserver\\share\\plugins.json');
+      assert.equal(serializedUnc, '//fileserver/share/plugins.json');
+      fs.writeFileSync(
+        uncReceiptPath,
+        JSON.stringify({ schemaVersion: 1, pluginsJsonPath: serializedUnc }),
+        'utf8',
+      );
+      const uncInspected = inspectRegistrationReceipt(uncReceiptPath, { platform: 'win32' });
+      assert.equal(uncInspected.status, 'ok');
+      assert.equal(uncInspected.receipt.pluginsJsonPath, serializedUnc);
+
+      // 8. Owner paths are never trimmed: distinct trailing-space filenames never alias each other.
+      const spacedOwnerPath = `${otherPluginsJson} `;
+      fs.writeFileSync(
+        installedB.receiptPath,
+        JSON.stringify({ ...JSON.parse(fs.readFileSync(installedB.receiptPath, 'utf8')), pluginsJsonPath: spacedOwnerPath }),
+        'utf8',
+      );
+      assert.throws(
+        () =>
+          runSetup({
+            repoRoot,
+            homedir,
+            pluginsJsonPath: otherPluginsJson,
+            dryRun: true,
+            nodeExecPath: '/usr/local/bin/node',
+            nodeVersion: 'v24.18.0',
+            platform: 'linux',
+            env: { PATH: '' },
+            log: () => {},
+          }),
+        /already registered to/,
+      );
+      const nonMatchingDryUninstall = runSetup({
+        repoRoot,
+        homedir,
+        pluginsJsonPath: otherPluginsJson,
+        uninstall: true,
+        dryRun: true,
+        nodeVersion: 'v24.18.0',
+        platform: 'linux',
+        log: () => {},
+      });
+      assert.equal(nonMatchingDryUninstall.deletedReceipt, false);
+      assert.equal(nonMatchingDryUninstall.deletedReleases, false);
+      if (process.platform !== 'win32') {
+        const matchingSpacedUninstall = runSetup({
+          repoRoot,
+          homedir,
+          pluginsJsonPath: spacedOwnerPath,
+          uninstall: true,
+          nodeVersion: 'v24.18.0',
+          platform: 'linux',
+          log: () => {},
+        });
+        assert.equal(matchingSpacedUninstall.deletedReceipt, true);
+        assert.equal(matchingSpacedUninstall.deletedReleases, true);
+      }
+
+      // 9. POSIX owner keys preserve literal backslashes so `/state/team\plugins.json` never aliases `/state/team/plugins.json`.
+      assert.notEqual(
+        normalizeRegistryOwnerKey('/state/team\\plugins.json', 'linux'),
+        normalizeRegistryOwnerKey('/state/team/plugins.json', 'linux'),
+      );
+      assert.equal(
+        normalizeRegistryOwnerKey('C:\\State\\Team\\plugins.json', 'win32'),
+        normalizeRegistryOwnerKey('c:/state/team/plugins.json', 'win32'),
+      );
+      if (process.platform !== 'win32') {
+        const bsDir = path.join(tmpDir, 'bs-owner');
+        fs.mkdirSync(path.join(bsDir, 'team'), { recursive: true });
+        const backslashFile = path.join(bsDir, 'team\\plugins.json');
+        const slashFile = path.join(bsDir, 'team', 'plugins.json');
+        const bsInstalled = runSetup({
+          repoRoot,
+          homedir,
+          pluginsJsonPath: backslashFile,
+          nodeExecPath: '/usr/local/bin/node',
+          nodeVersion: 'v24.18.0',
+          platform: 'linux',
+          env: { PATH: '' },
+          log: () => {},
+        });
+        assert.equal(
+          JSON.parse(fs.readFileSync(bsInstalled.receiptPath, 'utf8')).pluginsJsonPath,
+          backslashFile,
+        );
+        const wrongSlashUninstall = runSetup({
+          repoRoot,
+          homedir,
+          pluginsJsonPath: slashFile,
+          uninstall: true,
+          nodeVersion: 'v24.18.0',
+          platform: 'linux',
+          log: () => {},
+        });
+        assert.equal(wrongSlashUninstall.deletedReceipt, false);
+        assert.equal(wrongSlashUninstall.deletedReleases, false);
+        assert.equal(fs.existsSync(bsInstalled.receiptPath), true);
+        assert.equal(fs.existsSync(bsInstalled.releaseDir), true);
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves an aged home lock held by a live process and reclaims locks from exited processes', () => {
+    const { tmpDir, repoRoot, homedir, pluginsJsonPath } = createTempRepoFixture();
+    try {
+      const receiptPath = path.join(homedir, '.parley', 'registration.json');
+      const lockPath = `${receiptPath}.parley.lock`;
+      fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+
+      // 1. Aged lock (>30s old) owned by the current live PID must NOT be evicted.
+      const liveLockContent = `${JSON.stringify({ pid: process.pid, token: 'live-owner-token', createdAt: Date.now() - 120_000 })}\n`;
+      fs.writeFileSync(lockPath, liveLockContent, 'utf8');
+      const oldDate = new Date(Date.now() - 120_000);
+      fs.utimesSync(lockPath, oldDate, oldDate);
+
+      assert.throws(
+        () =>
+          runSetup({
+            repoRoot,
+            homedir,
+            pluginsJsonPath,
+            nodeExecPath: '/usr/local/bin/node',
+            nodeVersion: 'v24.18.0',
+            platform: 'linux',
+            env: { PATH: '' },
+            log: () => {},
+            _lockWaitMs: 120,
+            _lockStaleMs: 10,
+          }),
+        /Timed out waiting for Parley lock/,
+      );
+      assert.equal(fs.existsSync(lockPath), true);
+      assert.equal(fs.readFileSync(lockPath, 'utf8'), liveLockContent);
+
+      // 2. Lock held by a confirmed-exited child PID is reclaimed cleanly.
+      const deadChild = spawnSync(process.execPath, ['-e', 'process.exit(0)'], { encoding: 'utf8' });
+      assert.equal(deadChild.status, 0);
+      assert.ok(deadChild.pid > 0);
+      fs.writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: deadChild.pid, token: 'dead-owner-token', createdAt: Date.now() })}\n`,
+        'utf8',
+      );
+
+      const installed = runSetup({
+        repoRoot,
+        homedir,
+        pluginsJsonPath,
+        nodeExecPath: '/usr/local/bin/node',
+        nodeVersion: 'v24.18.0',
+        platform: 'linux',
+        env: { PATH: '' },
+        log: () => {},
+        _lockWaitMs: 500,
+      });
+      assert.equal(installed.action, 'install');
+      assert.equal(fs.existsSync(lockPath), false);
+      assert.equal(fs.existsSync(`${lockPath}.reclaim`), false);
+
+      // 3. When a sidecar reclaim lock is already held by another reclaimer, a concurrent waiter
+      //    must NOT unlink the target lockfile directly.
+      fs.writeFileSync(
+        lockPath,
+        `${JSON.stringify({ pid: deadChild.pid, token: 'dead-contested', createdAt: Date.now() })}\n`,
+        'utf8',
+      );
+      fs.writeFileSync(`${lockPath}.reclaim`, 'held\n', 'utf8');
+      assert.throws(
+        () =>
+          runSetup({
+            repoRoot,
+            homedir,
+            pluginsJsonPath,
+            nodeExecPath: '/usr/local/bin/node',
+            nodeVersion: 'v24.18.0',
+            platform: 'linux',
+            env: { PATH: '' },
+            log: () => {},
+            _lockWaitMs: 120,
+          }),
+        /Timed out waiting for Parley lock/,
+      );
+      assert.equal(fs.existsSync(lockPath), true);
+      fs.rmSync(`${lockPath}.reclaim`, { force: true });
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

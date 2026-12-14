@@ -205,9 +205,12 @@ function assertCleanTarballEntries(files, label) {
     'scripts/setup.mjs',
     'scripts/doctor.mjs',
     'hosts/antigravity/plugins/parley/plugin.json',
+    'hosts/antigravity/plugins/parley/README.md',
+    'hosts/antigravity/plugins/parley/assets/logo.svg',
     'hosts/antigravity/plugins/parley/mcp_config.example.json',
     'hosts/antigravity/plugins/parley/skills/parley/SKILL.md',
     'hosts/antigravity/plugins/parley/skills/council/SKILL.md',
+    'config.example.json',
     'docs/architecture.md',
     'docs/compatibility.md',
     'docs/council-protocol.md',
@@ -215,6 +218,7 @@ function assertCleanTarballEntries(files, label) {
     'CHANGELOG.md',
     'README.md',
     'CONTRIBUTING.md',
+    'SECURITY.md',
     'LICENSE',
   ];
   for (const req of required) {
@@ -234,11 +238,25 @@ function assertCleanTarballEntries(files, label) {
   }
 }
 
+function parsePackEntry(stdout) {
+  const parsed = JSON.parse(stdout);
+  if (Array.isArray(parsed)) {
+    return parsed[0];
+  }
+  if (parsed && typeof parsed === 'object') {
+    const entries = Object.values(parsed);
+    if (entries.length > 0 && entries[0] && typeof entries[0] === 'object') {
+      return entries[0];
+    }
+  }
+  throw new Error('Unexpected `npm pack --json` output format.');
+}
+
 function verifyTarballAllowlist() {
   // 1. Audit the live checkout read-only (never writes into REPO_ROOT).
   const liveDry = runNpm(['pack', '--dry-run', '--ignore-scripts', '--json'], { cwd: REPO_ROOT });
   assert.equal(liveDry.status, 0, `npm pack --dry-run (live) failed: ${liveDry.stderr}`);
-  const liveFiles = JSON.parse(liveDry.stdout)[0].files.map((f) => f.path.replace(/\\/g, '/'));
+  const liveFiles = parsePackEntry(liveDry.stdout).files.map((f) => f.path.replace(/\\/g, '/'));
   assertCleanTarballEntries(liveFiles, 'live');
 
   // 2. Seed synthetic gitignored/private files inside a disposable copy and verify exclusion.
@@ -256,7 +274,7 @@ function verifyTarballAllowlist() {
 
     const copyDry = runNpm(['pack', '--dry-run', '--ignore-scripts', '--json'], { cwd: auditDir });
     assert.equal(copyDry.status, 0, `npm pack --dry-run (seeded copy) failed: ${copyDry.stderr}`);
-    const copyFiles = JSON.parse(copyDry.stdout)[0].files.map((f) => f.path.replace(/\\/g, '/'));
+    const copyFiles = parsePackEntry(copyDry.stdout).files.map((f) => f.path.replace(/\\/g, '/'));
     assertCleanTarballEntries(copyFiles, 'seeded-copy');
     assert.deepEqual(
       [...copyFiles].sort(),
@@ -296,7 +314,7 @@ async function verifyPackedInstallLifecycle() {
       '--json',
     ]);
     assert.equal(packRes.status, 0, `npm pack failed: ${packRes.stderr}`);
-    const tarballName = JSON.parse(packRes.stdout)[0].filename;
+    const tarballName = parsePackEntry(packRes.stdout).filename;
     const tarballPath = path.join(packDir, tarballName);
     assert.ok(fs.existsSync(tarballPath), `Tarball not found: ${tarballPath}`);
 
@@ -460,7 +478,11 @@ async function verifyPackedInstallLifecycle() {
     assert.equal(askRes.exitCode, 0, askRes.stderr);
     const askMsg = askRes.messages.find((m) => m.id === 2);
     assert.equal(askMsg.result.isError, false);
-    assert.match(askMsg.result.content[0].text, /ECHO:Pack probe "quotes" & \$var\|DEPTH:1/);
+    const askText = askMsg.result.content[0].text;
+    assert.match(askText, /ECHO:Pack probe "quotes" & \$var\|DEPTH:1/);
+    const askHeader = JSON.parse(askText.slice(0, askText.indexOf('\n\n')));
+    assert.deepEqual(askHeader.attribution, { expectedVendor: 'openai' });
+    assert.equal(Object.prototype.hasOwnProperty.call(askHeader, 'usage'), false);
     console.log('[OK] Registered launcher executed synthetic parley_ask with stdin & PARLEY_DEPTH=1');
 
     // 7. Verify failure modes: signed-out and stale Node path.

@@ -295,7 +295,6 @@ export function createParleyTools({
           delegationAllowed: policy.allowed,
           ...(policy.allowed ? {} : { delegationBlockedReason: policy.reason }),
           preferredRuntime: config.preferredRuntime ?? 'host-native',
-          reportUsage: config.reportUsage !== false,
           providers,
         });
       },
@@ -816,7 +815,6 @@ export function createParleyServer(options = {}) {
       jobRetentionMs: config.jobRetentionMs,
       maxBufferedLines: config.maxBufferedLines,
       delegationDepth: delegationPolicy.depth ?? 0,
-      reportUsage: config.reportUsage !== false,
       env: effectiveEnv,
       spawnFn: options.spawnFn,
     });

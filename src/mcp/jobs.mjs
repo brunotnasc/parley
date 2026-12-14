@@ -124,15 +124,16 @@ function normalizeWorktreeMeta(worktree) {
 
 /**
  * Normalizes optional invocation attribution into the job's passive identity record.
- * `confirmed*` fields start null and are only filled from runtime-emitted parser output.
+ * `expectedVendor` stays null whenever cleared for potential redirect; `requestedModel`
+ * is emitted only when explicitly provided.
  */
 function normalizeInvocationAttribution(attribution) {
   if (!attribution || typeof attribution !== 'object') return null;
+  const expectedVendor = nonEmptyStringOrNull(attribution.expectedVendor);
+  const requestedModel = nonEmptyStringOrNull(attribution.requestedModel);
   return {
-    expectedVendor: nonEmptyStringOrNull(attribution.expectedVendor),
-    confirmedVendor: null,
-    requestedModel: nonEmptyStringOrNull(attribution.requestedModel),
-    confirmedModel: null,
+    expectedVendor,
+    ...(requestedModel ? { requestedModel } : {}),
   };
 }
 
@@ -152,7 +153,6 @@ export class JobManager {
   #maxBufferedLines;
   #maxOutputBytes;
   #delegationDepth;
-  #reportUsage;
   #baseEnv;
   #spawnFn;
 
@@ -168,7 +168,6 @@ export class JobManager {
       options.delegationDepth >= 0
         ? options.delegationDepth
         : 0;
-    this.#reportUsage = options.reportUsage !== false;
     this.#baseEnv = options.env ?? null;
     this.#spawnFn = options.spawnFn ?? spawnProcess;
   }
@@ -206,10 +205,6 @@ export class JobManager {
       : {};
 
     if (job.status === 'completed') {
-      // Compact usage (when known) is returned by default so hosts can attribute token
-      // spend without requesting verbose diagnostics; `reportUsage: false` suppresses it.
-      const compactUsage =
-        !diagnostics && this.#reportUsage && job.result.usage ? { usage: job.result.usage } : {};
       return {
         status: 'completed',
         jobId: job.jobId,
@@ -222,10 +217,8 @@ export class JobManager {
         ...(job.result.warnings?.length > 0 || diagnostics
           ? { warnings: job.result.warnings ?? [] }
           : {}),
-        ...compactUsage,
         ...(diagnostics
           ? {
-              usage: job.result.usage,
               stats: job.result.stats,
               stderrTail: job.stderrTail.toArray(20),
             }
@@ -523,22 +516,12 @@ export class JobManager {
           job.sessionId = parsed.sessionId;
           notifySessionId(parsed.sessionId);
         }
-        const confirmedVendor = nonEmptyStringOrNull(parsed.confirmedVendor);
-        const confirmedModel = nonEmptyStringOrNull(parsed.confirmedModel);
-        if (!job.attribution && (confirmedVendor || confirmedModel)) {
-          job.attribution = normalizeInvocationAttribution({});
-        }
-        if (job.attribution) {
-          if (confirmedVendor) job.attribution.confirmedVendor = confirmedVendor;
-          if (confirmedModel) job.attribution.confirmedModel = confirmedModel;
-        }
         job.warnings = mergeWarnings(seedWarnings, parsed.warnings);
 
         if (parsed.ok) {
           job.status = 'completed';
           job.result = {
             response: parsed.response ?? '',
-            usage: parsed.usage ?? null,
             warnings: job.warnings,
             stats: parsed.stats ?? null,
           };

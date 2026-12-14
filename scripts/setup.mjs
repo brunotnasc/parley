@@ -21,6 +21,53 @@ const LOCK_STALE_MS = 30_000;
 const LOCK_WAIT_MS = 2_000;
 const WINDOWS_RETRYABLE_DELETE_CODES = new Set(['EBUSY', 'EPERM', 'EACCES', 'ENOTEMPTY']);
 const WINDOWS_DRIVE_RELATIVE_RE = /^[A-Za-z]:(?![\\/])/;
+const WINDOWS_FULLY_QUALIFIED_RE = /^(?:[A-Za-z]:[\\/]|(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+)/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+
+function isFullyQualifiedPath(candidate, platform = process.platform) {
+  if (typeof candidate !== 'string') return false;
+  if (candidate.length === 0 || CONTROL_CHAR_RE.test(candidate)) return false;
+  if (platform === 'win32') {
+    if (WINDOWS_DRIVE_RELATIVE_RE.test(candidate)) return false;
+    return WINDOWS_FULLY_QUALIFIED_RE.test(candidate);
+  }
+  return (
+    path.posix.isAbsolute(candidate) ||
+    (process.platform === 'win32' && WINDOWS_FULLY_QUALIFIED_RE.test(candidate))
+  );
+}
+
+function isProcessAlive(pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === 'EPERM';
+  }
+}
+
+function parseLockOwnerPid(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return null;
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (Number.isSafeInteger(parsed?.pid) && parsed.pid > 0) {
+        return parsed.pid;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+  const firstLine = trimmed.split(/\r?\n/)[0]?.trim() ?? '';
+  if (/^\d+$/.test(firstLine)) {
+    const pid = Number.parseInt(firstLine, 10);
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
+  }
+  return null;
+}
 
 export function toForwardSlashPath(filePath) {
   return String(filePath).replace(/\\/g, '/');
@@ -29,6 +76,18 @@ export function toForwardSlashPath(filePath) {
 export function normalizePathKey(filePath, platform = process.platform) {
   const normalized = toForwardSlashPath(filePath).replace(/\/+$/, '');
   return platform === 'win32' ? normalized.toLowerCase() : normalized;
+}
+
+/**
+ * Normalizes a plugins.json registry owner path for ownership equality checks.
+ * Preserves literal backslashes on POSIX (where `\` is a valid filename character).
+ */
+export function normalizeRegistryOwnerKey(filePath, platform = process.platform) {
+  const str = String(filePath);
+  if (platform === 'win32') {
+    return toForwardSlashPath(str).replace(/\/+$/, '').toLowerCase();
+  }
+  return str.replace(/\/+$/, '');
 }
 
 function parseNodeMajor(versionString) {
@@ -81,31 +140,93 @@ function sha256Buffer(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-function withFileLock(targetPath, fn) {
+function isLockReclaimable(lockPath, staleMs) {
+  try {
+    const stat = fs.statSync(lockPath);
+    const existingRaw = fs.readFileSync(lockPath, 'utf8');
+    const ownerPid = parseLockOwnerPid(existingRaw);
+    if (ownerPid !== null) {
+      return !isProcessAlive(ownerPid);
+    }
+    return Date.now() - stat.mtimeMs > staleMs;
+  } catch {
+    return false;
+  }
+}
+
+function tryAcquireLockFile(lockPath, lockContent) {
+  const fd = fs.openSync(lockPath, 'wx');
+  try {
+    fs.writeFileSync(fd, lockContent, 'utf8');
+    return fd;
+  } catch (err) {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // Ignore.
+    }
+    try {
+      fs.rmSync(lockPath, { force: true });
+    } catch {
+      // Ignore.
+    }
+    throw err;
+  }
+}
+
+function withFileLock(targetPath, fn, { waitMs = LOCK_WAIT_MS, staleMs = LOCK_STALE_MS } = {}) {
   const dir = path.dirname(targetPath);
   fs.mkdirSync(dir, { recursive: true });
   const lockPath = `${targetPath}.parley.lock`;
-  const deadline = Date.now() + LOCK_WAIT_MS;
+  const reclaimPath = `${lockPath}.reclaim`;
+  const deadline = Date.now() + waitMs;
+  const lockToken = crypto.randomUUID();
+  const lockContent = `${JSON.stringify({ pid: process.pid, token: lockToken, createdAt: Date.now() })}\n`;
   let fd = null;
 
   while (fd === null) {
     try {
-      fd = fs.openSync(lockPath, 'wx');
-      fs.writeFileSync(fd, `${process.pid}\n${Date.now()}\n`, 'utf8');
+      fd = tryAcquireLockFile(lockPath, lockContent);
     } catch (err) {
       if (err?.code !== 'EEXIST') throw err;
-      try {
-        const stat = fs.statSync(lockPath);
-        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
-          fs.rmSync(lockPath, { force: true });
-          continue;
+      if (isLockReclaimable(lockPath, staleMs)) {
+        // Serialize stale-lock reclamation through an exclusive sidecar lock and re-verify
+        // liveness inside it so concurrent reclaimers can never delete a live replacement lock.
+        let reclaimFd = null;
+        try {
+          reclaimFd = fs.openSync(reclaimPath, 'wx');
+        } catch (reclaimErr) {
+          if (reclaimErr?.code !== 'EEXIST') throw reclaimErr;
         }
-      } catch {
-        continue;
+        if (reclaimFd !== null) {
+          try {
+            if (isLockReclaimable(lockPath, staleMs)) {
+              fs.rmSync(lockPath, { force: true });
+              try {
+                fd = tryAcquireLockFile(lockPath, lockContent);
+              } catch (acquireErr) {
+                if (acquireErr?.code !== 'EEXIST') throw acquireErr;
+              }
+            }
+          } finally {
+            try {
+              fs.closeSync(reclaimFd);
+            } catch {
+              // Ignore.
+            }
+            try {
+              fs.rmSync(reclaimPath, { force: true });
+            } catch {
+              // Ignore.
+            }
+          }
+          if (fd !== null) break;
+        }
       }
       if (Date.now() >= deadline) {
         throw new Error(
-          `Timed out waiting for Parley lock on ${targetPath} (${lockPath}). Another Parley setup/uninstall may be running.`,
+          `Timed out waiting for Parley lock on ${targetPath} (${lockPath}; reclamation sidecar: ${reclaimPath}). ` +
+            `Another Parley setup/uninstall may be running. If you confirm no Parley installer is active, remove ${lockPath} (and ${reclaimPath} if present) manually and retry.`,
         );
       }
       sleepSync(25);
@@ -121,9 +242,11 @@ function withFileLock(targetPath, fn) {
       // Ignore.
     }
     try {
-      fs.rmSync(lockPath, { force: true });
+      if (fs.readFileSync(lockPath, 'utf8') === lockContent) {
+        fs.rmSync(lockPath, { force: true });
+      }
     } catch {
-      // Ignore.
+      // Lock already removed or replaced by another owner; never unlink someone else's lock.
     }
   }
 }
@@ -180,7 +303,7 @@ function assertNoInterveningEdit(pluginsJsonPath, expectedHash) {
   }
 }
 
-export function inspectRegistrationReceipt(receiptPath) {
+export function inspectRegistrationReceipt(receiptPath, { platform = process.platform } = {}) {
   let raw;
   try {
     raw = fs.readFileSync(receiptPath, 'utf8');
@@ -209,7 +332,7 @@ export function inspectRegistrationReceipt(receiptPath) {
   try {
     parsed = JSON.parse(raw);
   } catch (err) {
-    // Corrupt JSON receipt is treated as absent; uninstall still checks managed release roots.
+    // Malformed receipt is reported explicitly so setup fails closed and uninstall preserves releases.
     return {
       status: 'corrupt',
       receipt: null,
@@ -228,35 +351,41 @@ export function inspectRegistrationReceipt(receiptPath) {
       error: `Registration receipt at ${receiptPath} must be a JSON object.`,
     };
   }
-  if (parsed.schemaVersion === undefined) {
+  const legacyUnversioned = parsed.schemaVersion === undefined;
+  if (!legacyUnversioned && parsed.schemaVersion !== REGISTRATION_SCHEMA_VERSION) {
     return {
-      status: 'ok',
-      receipt: { ...parsed, schemaVersion: REGISTRATION_SCHEMA_VERSION },
-      schemaVersion: REGISTRATION_SCHEMA_VERSION,
-      legacyUnversioned: true,
-      error: null,
+      status: 'unsupported-schema',
+      receipt: null,
+      schemaVersion: parsed.schemaVersion,
+      legacyUnversioned: false,
+      error: `Unsupported Parley registration receipt schemaVersion (${JSON.stringify(parsed.schemaVersion)}) at ${receiptPath}; this Parley CLI supports schemaVersion ${REGISTRATION_SCHEMA_VERSION}. Upgrade Parley before running setup or uninstall.`,
     };
   }
-  if (parsed.schemaVersion === REGISTRATION_SCHEMA_VERSION) {
+  if (
+    typeof parsed.pluginsJsonPath !== 'string' ||
+    !isFullyQualifiedPath(parsed.pluginsJsonPath, platform)
+  ) {
     return {
-      status: 'ok',
-      receipt: parsed,
+      status: 'corrupt',
+      receipt: null,
       schemaVersion: REGISTRATION_SCHEMA_VERSION,
-      legacyUnversioned: false,
-      error: null,
+      legacyUnversioned,
+      error: `Registration receipt at ${receiptPath} is missing a valid absolute pluginsJsonPath ownership record.`,
     };
   }
   return {
-    status: 'unsupported-schema',
-    receipt: null,
-    schemaVersion: parsed.schemaVersion,
-    legacyUnversioned: false,
-    error: `Unsupported Parley registration receipt schemaVersion (${JSON.stringify(parsed.schemaVersion)}) at ${receiptPath}; this Parley CLI supports schemaVersion ${REGISTRATION_SCHEMA_VERSION}. Upgrade Parley before running setup or uninstall.`,
+    status: 'ok',
+    receipt: legacyUnversioned
+      ? { ...parsed, schemaVersion: REGISTRATION_SCHEMA_VERSION }
+      : parsed,
+    schemaVersion: REGISTRATION_SCHEMA_VERSION,
+    legacyUnversioned,
+    error: null,
   };
 }
 
-export function readRegistrationReceipt(receiptPath) {
-  const inspected = inspectRegistrationReceipt(receiptPath);
+export function readRegistrationReceipt(receiptPath, options) {
+  const inspected = inspectRegistrationReceipt(receiptPath, options);
   return inspected.status === 'ok' ? inspected.receipt : null;
 }
 
@@ -540,8 +669,8 @@ export function runSetup(options = {}) {
   const defaultPluginsJsonPath = resolveTargetFileForUpdate(
     path.join(homedir, '.gemini', 'config', 'plugins.json'),
   );
-  const pluginsJsonKey = normalizePathKey(pluginsJsonPath, platform);
-  const defaultPluginsJsonKey = normalizePathKey(defaultPluginsJsonPath, platform);
+  const pluginsJsonKey = normalizeRegistryOwnerKey(pluginsJsonPath, platform);
+  const defaultPluginsJsonKey = normalizeRegistryOwnerKey(defaultPluginsJsonPath, platform);
   const dryRun = Boolean(options.dryRun);
   const uninstall = Boolean(options.uninstall);
   const linkMode = Boolean(options.link);
@@ -552,17 +681,27 @@ export function runSetup(options = {}) {
   const env = options.env ?? process.env;
   const cwd = options.cwd ?? process.cwd();
   const log = options.log ?? console.log;
+  const writeJson = options._writeJsonAtomic ?? writeJsonAtomic;
+  const lockOpts = {
+    ...(options._lockWaitMs !== undefined ? { waitMs: options._lockWaitMs } : {}),
+    ...(options._lockStaleMs !== undefined ? { staleMs: options._lockStaleMs } : {}),
+  };
 
   const execute = () => {
     // 1. Validate existing plugins.json and registration receipt BEFORE any writes or deletions.
     const pluginsSnap = readExistingPluginsJson(pluginsJsonPath);
     const existing = pluginsSnap.data;
     const existingEntries = Array.isArray(existing.entries) ? [...existing.entries] : [];
-    const receiptInfo = inspectRegistrationReceipt(receiptPath);
+    const receiptInfo = inspectRegistrationReceipt(receiptPath, { platform });
     if (receiptInfo.status === 'unsupported-schema' || receiptInfo.status === 'read-error') {
       throw new Error(receiptInfo.error);
     }
     const receipt = receiptInfo.receipt;
+    const receiptPluginsKey =
+      receiptInfo.status === 'ok'
+        ? normalizeRegistryOwnerKey(resolveTargetFileForUpdate(receipt.pluginsJsonPath), platform)
+        : null;
+    const receiptMalformed = receiptInfo.status === 'corrupt';
 
     const repoPluginsRoot = path.join(repoRoot, 'hosts', 'antigravity', 'plugins');
     const repoMcpConfigPath = path.join(repoPluginsRoot, 'parley', 'mcp_config.json');
@@ -573,6 +712,7 @@ export function runSetup(options = {}) {
 
     if (uninstall) {
       let removedEntry = false;
+      let removedRepoEntry = false;
       const filtered = existingEntries.filter((entry) => {
         if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string') {
           return true;
@@ -583,6 +723,9 @@ export function runSetup(options = {}) {
         const isRepoMatch = entryKey === repoPluginsKey;
         if (isReceiptMatch || isManagedMatch || isRepoMatch) {
           removedEntry = true;
+          if (isRepoMatch) {
+            removedRepoEntry = true;
+          }
           return false;
         }
         return true;
@@ -595,7 +738,7 @@ export function runSetup(options = {}) {
           log(JSON.stringify(updated, null, 2));
         } else {
           assertNoInterveningEdit(pluginsJsonPath, pluginsSnap.rawHash);
-          writeJsonAtomic(pluginsJsonPath, updated);
+          writeJson(pluginsJsonPath, updated);
           log(
             removedEntry
               ? `[OK] Removed Parley entry from ${pluginsJsonPath}`
@@ -606,15 +749,14 @@ export function runSetup(options = {}) {
         log(`[INFO] ${pluginsJsonPath} does not exist; nothing to unregister.`);
       }
 
-      // Scope Option B release cleanup strictly to the selected registry so uninstalling
-      // against an unrelated --plugins-json never deletes releases still used by the default registry.
-      const receiptPluginsKey = receipt?.pluginsJsonPath
-        ? normalizePathKey(receipt.pluginsJsonPath, platform)
-        : null;
+      // Scope Option B release and linked-launcher cleanup strictly to the owning registry.
+      // Never treat a malformed or ownerless receipt as absent.
       const receiptMatchesRegistry =
-        receiptPluginsKey !== null
+        receiptInfo.status === 'ok'
           ? receiptPluginsKey === pluginsJsonKey
-          : pluginsJsonKey === defaultPluginsJsonKey;
+          : receiptInfo.status === 'missing'
+            ? pluginsJsonKey === defaultPluginsJsonKey
+            : false;
 
       let deletedReceipt = false;
       if (receiptMatchesRegistry && fs.existsSync(receiptPath)) {
@@ -627,7 +769,11 @@ export function runSetup(options = {}) {
       }
 
       let deletedMcpConfig = false;
-      if (fs.existsSync(repoMcpConfigPath) && (removedEntry || linkMode)) {
+      if (
+        fs.existsSync(repoMcpConfigPath) &&
+        receiptMatchesRegistry &&
+        (removedRepoEntry || linkMode)
+      ) {
         deletedMcpConfig = true;
         if (dryRun) {
           log(`[DryRun] Would delete ${repoMcpConfigPath}`);
@@ -641,7 +787,17 @@ export function runSetup(options = {}) {
       // uninstalling the registry that owns those releases (never breaking another registry).
       let deletedReleases = false;
       const leftoverPaths = [];
-      if (!linkMode && receiptMatchesRegistry && fs.existsSync(releasesDir)) {
+      if (receiptMalformed) {
+        log(
+          `[WARN] Registration receipt at ${receiptPath} is malformed (${receiptInfo.error}); preserving ${receiptPath} and managed releases until inspected manually.`,
+        );
+        if (fs.existsSync(receiptPath)) {
+          leftoverPaths.push(receiptPath);
+        }
+        if (!linkMode && fs.existsSync(releasesDir)) {
+          leftoverPaths.push(releasesDir);
+        }
+      } else if (!linkMode && receiptMatchesRegistry && fs.existsSync(releasesDir)) {
         if (isSymlinkOrJunction(parleyHome) || isSymlinkOrJunction(releasesDir)) {
           log(
             `[WARN] Refusing to delete ${releasesDir} because it (or ${parleyHome}) is a symlink or junction.`,
@@ -684,6 +840,19 @@ export function runSetup(options = {}) {
     }
 
     // --- INSTALL / STAGE / LINK ---
+    // Enforce single owning registry per Parley home before mutating any files.
+    if (receiptMalformed) {
+      throw new Error(
+        `Parley registration receipt at ${receiptPath} is malformed (${receiptInfo.error}). Inspect or remove it manually before running setup.`,
+      );
+    }
+    if (receiptInfo.status === 'ok' && receiptPluginsKey !== pluginsJsonKey) {
+      throw new Error(
+        `Parley home ${parleyHome} is already registered to ${receipt.pluginsJsonPath} (recorded in ${receiptPath}). ` +
+          `Uninstall that registration first (\`parley uninstall --plugins-json "${receipt.pluginsJsonPath}"\`) before registering ${pluginsJsonPath}.`,
+      );
+    }
+
     const major = parseNodeMajor(nodeVersion);
     if (major < 24) {
       throw new Error(`Parley requires Node.js >= 24.0.0, found ${nodeVersion}.`);
@@ -942,19 +1111,22 @@ export function runSetup(options = {}) {
       mode: linkMode ? 'link' : 'staged',
       releaseId,
       pluginsRoot: pluginsRootNormalized,
-      pluginsJsonPath: toForwardSlashPath(pluginsJsonPath),
+      pluginsJsonPath:
+        platform === 'win32' ? toForwardSlashPath(pluginsJsonPath) : String(pluginsJsonPath),
       mcpConfigPath: toForwardSlashPath(targetMcpConfigPath),
       updatedAt: new Date().toISOString(),
     };
 
     if (dryRun) {
+      log(`[DryRun] Would write receipt ${receiptPath}`);
       log(`[DryRun] Would write ${pluginsJsonPath}:`);
       log(JSON.stringify(updatedPlugins, null, 2));
-      log(`[DryRun] Would write receipt ${receiptPath}`);
     } else {
       assertNoInterveningEdit(pluginsJsonPath, pluginsSnap.rawHash);
-      writeJsonAtomic(pluginsJsonPath, updatedPlugins);
-      writeJsonAtomic(receiptPath, receiptData);
+      // Persist ownership receipt BEFORE making the plugins.json entry live so an
+      // interruption between writes cannot leave an active registration unowned.
+      writeJson(receiptPath, receiptData);
+      writeJson(pluginsJsonPath, updatedPlugins);
       if (alreadyRegisteredExact) {
         log(`[OK] Parley plugin path already registered in ${pluginsJsonPath}`);
       } else {
@@ -986,7 +1158,18 @@ export function runSetup(options = {}) {
   if (dryRun) {
     return execute();
   }
-  return withFileLock(pluginsJsonPath, execute);
+  // Serialize ownership checks and receipt mutations at the shared Parley home first,
+  // then acquire the target registry lock in a consistent global order.
+  const receiptLockPath = resolveTargetFileForUpdate(receiptPath);
+  const receiptLockKey = normalizeRegistryOwnerKey(receiptLockPath, platform);
+  if (receiptLockKey === pluginsJsonKey) {
+    return withFileLock(pluginsJsonPath, execute, lockOpts);
+  }
+  return withFileLock(
+    receiptLockPath,
+    () => withFileLock(pluginsJsonPath, execute, lockOpts),
+    lockOpts,
+  );
 }
 
 if (isMainModule(import.meta.url)) {

@@ -23,7 +23,7 @@ describe('loadConfig', () => {
       assert.equal(cfg.defaultStatusWaitMs, 30_000);
       assert.equal(cfg.maxDelegationDepth, 1);
       assert.equal(cfg.preferredRuntime, 'host-native');
-      assert.equal(cfg.reportUsage, true);
+      assert.equal(Object.prototype.hasOwnProperty.call(cfg, 'reportUsage'), false);
       assert.equal(cfg.worktreeRoot, null);
       assert.equal(cfg.worktreeWarnThreshold, 10);
       assert.equal(cfg.providers.codex.model, null);
@@ -116,14 +116,14 @@ describe('loadConfig', () => {
     }
   });
 
-  it('validates preferredRuntime and reportUsage strictly', () => {
+  it('validates preferredRuntime strictly and silently ignores legacy reportUsage keys', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-cfg-routing-'));
     try {
       const okPath = path.join(tmpDir, 'ok.json');
       fs.writeFileSync(okPath, JSON.stringify({ preferredRuntime: 'external', reportUsage: false }), 'utf8');
       const ok = loadConfig({ configPath: okPath });
       assert.equal(ok.preferredRuntime, 'external');
-      assert.equal(ok.reportUsage, false);
+      assert.equal(Object.prototype.hasOwnProperty.call(ok, 'reportUsage'), false);
 
       for (const badRuntime of ['local', 'cli', 'HOST-NATIVE', '', null, 123]) {
         const badPath = path.join(tmpDir, 'bad-runtime.json');
@@ -135,10 +135,11 @@ describe('loadConfig', () => {
         );
       }
 
-      for (const badUsage of ['false', 0, 1, null]) {
-        const badPath = path.join(tmpDir, 'bad-usage.json');
-        fs.writeFileSync(badPath, JSON.stringify({ reportUsage: badUsage }), 'utf8');
-        assert.throws(() => loadConfig({ configPath: badPath }), /reportUsage.*boolean/);
+      for (const legacyUsage of [true, false, 'false', 0, null]) {
+        const legacyPath = path.join(tmpDir, 'legacy-usage.json');
+        fs.writeFileSync(legacyPath, JSON.stringify({ reportUsage: legacyUsage }), 'utf8');
+        const loaded = loadConfig({ configPath: legacyPath });
+        assert.equal(Object.prototype.hasOwnProperty.call(loaded, 'reportUsage'), false);
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

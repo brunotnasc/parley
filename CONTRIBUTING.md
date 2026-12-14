@@ -1,6 +1,8 @@
 # Contributing to Parley
 
-Thanks for contributing to Parley. Keep changes small, cross-platform (Windows, macOS, Linux), and aligned with Parley's zero-dependency architecture.
+Please use [GitHub Issues](https://github.com/brunotnasc/parley/issues) for bug reports and feature proposals. Pull requests are limited to repository collaborators.
+
+For security vulnerabilities, use [Private Vulnerability Reporting](SECURITY.md) instead of opening a public issue.
 
 ## Prerequisites
 
@@ -8,7 +10,7 @@ Thanks for contributing to Parley. Keep changes small, cross-platform (Windows, 
 - **Git**
 - **OpenAI Codex CLI** (`npm i -g @openai/codex` and `codex login`) if you want to run live health checks against a real provider
 
-## Local Development Setup
+## Local Development
 
 1. Clone the repository and link your live working tree into Antigravity (zero-copy development mode):
    ```bash
@@ -29,18 +31,8 @@ Thanks for contributing to Parley. Keep changes small, cross-platform (Windows, 
    ```
    *(Equivalently: `npm run setup -- --link`, `npm run doctor`, `npm test`, `npm run verify:pack`.)*
 
-## Engineering Guidelines
+## Repository Conventions
 
-- **Zero runtime dependencies:** Pure Node.js 24+ native ESM (`.mjs`) using built-in modules and `node:test`. Do not add runtime npm dependencies.
-- **Thin provider wrappers:** Never read, store, log, or prompt for provider API keys. Delegate auth, model catalogs, sandboxing, and thread storage to each vendor CLI.
-- **Hardcoded safety guardrails:** `parley_ask`, `parley_resume`, and `parley_review` must hardcode read-only flags in code. Write delegation belongs exclusively in `parley_edit_worktree` inside verified Parley-managed detached Git worktrees.
-- **Cross-platform process safety:** Always spawn child processes with `shell: false`, pipe prompts over UTF-8 `stdin`, and resolve Windows `.cmd`/`.bat` shims via `src/utils/exec.mjs`.
-- **Protocol stdio purity:** `src/mcp/server.mjs` owns `stdout` exclusively for JSON-RPC frames; write diagnostics to `stderr` only.
-- **Repository hygiene:** Keep tracked files, docs, and fixtures free of secrets, hardcoded machine-specific paths, and generated `mcp_config.json` files. Use synthetic prompts and generic paths (such as `/workspace/example`) in test fixtures.
-- **Schema & compatibility budget:** Keep the `tools/list` schema compact (verified by `tests/mcp-server.test.mjs`), preserve the public contracts documented in [docs/compatibility.md](docs/compatibility.md) (verified by `tests/contracts.test.mjs`), keep `hosts/antigravity/plugins/parley/plugin.json` version in sync with `package.json`, and keep `config.example.json` aligned with `DEFAULT_CONFIG`.
-- **Changelog entries:** Add a concise entry under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md) for user-visible changes, calling out any breaking changes and migration steps explicitly.
-
-## Commit Style
-
-- Default branch: `master`.
-- Write plain imperative commit subjects without Conventional Commit prefixes (no `feat:`, `fix:`, `chore:`, or `docs:`), starting with a capitalized verb and omitting a trailing period (for example, `Add Codex auth status check`).
+- **Architecture & safety:** Pure Node.js 24+ native ESM with zero runtime dependencies, `shell: false` + UTF-8 `stdin` piping, hardcoded read-only flags on consultation/review tools, and `stdout` reserved exclusively for JSON-RPC frames. See [AGENTS.md](AGENTS.md), [docs/architecture.md](docs/architecture.md), and [docs/security.md](docs/security.md).
+- **Compatibility & manifests:** Preserve the public contracts in [docs/compatibility.md](docs/compatibility.md) (verified by `tests/contracts.test.mjs`), keep `hosts/antigravity/plugins/parley/plugin.json` in lockstep with `package.json`, keep `config.example.json` aligned with `DEFAULT_CONFIG`, and record user-visible changes under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+- **Commits:** Default branch `master`; use plain imperative commit subjects without Conventional Commit prefixes, starting with a capitalized verb and omitting a trailing period (for example, `Add Codex auth status check`).

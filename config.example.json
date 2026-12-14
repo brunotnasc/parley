@@ -7,7 +7,6 @@
   "maxBufferedLines": 200,
   "maxDelegationDepth": 1,
   "preferredRuntime": "host-native",
-  "reportUsage": true,
   "worktreeRoot": null,
   "worktreeWarnThreshold": 10,
   "providers": {

@@ -20,7 +20,7 @@ function readFixture(name) {
 }
 
 describe('Codex JSONL parser', () => {
-  it('parses exec success stream, extracts thread_id, ignores non-fatal config warning items, and normalizes usage', () => {
+  it('parses exec success stream, extracts thread_id, captures non-fatal config warning items, and ignores upstream usage', () => {
     const raw = readFixture('codex-exec-success.jsonl');
     const parsed = parseCodexOutput(raw, '', 0);
 
@@ -30,13 +30,7 @@ describe('Codex JSONL parser', () => {
     assert.deepEqual(parsed.messages, ['PARLEY_PROBE_OK']);
     assert.equal(parsed.warnings.length, 1);
     assert.match(parsed.warnings[0], /unrecognized configuration setting/);
-    assert.deepEqual(parsed.usage, {
-      input_tokens: 1250,
-      cached_input_tokens: 800,
-      cache_write_input_tokens: 0,
-      output_tokens: 12,
-      reasoning_output_tokens: 0,
-    });
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed, 'usage'), false);
     assert.equal(parsed.error, null);
   });
 
@@ -51,10 +45,10 @@ describe('Codex JSONL parser', () => {
       'First half of follow-up analysis.\n\nFinal recommendation after follow-up.',
     );
     assert.equal(parsed.messages.length, 2);
-    assert.equal(parsed.usage.reasoning_output_tokens, 10);
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed, 'usage'), false);
   });
 
-  it('parses review stream with command_execution items and zero usage cleanly', () => {
+  it('parses review stream with command_execution items and ignores upstream usage cleanly', () => {
     const raw = readFixture('codex-review-success.jsonl');
     const parsed = parseCodexOutput(raw, '', 0);
 
@@ -62,7 +56,7 @@ describe('Codex JSONL parser', () => {
     assert.equal(parsed.sessionId, '00000000-0000-4000-8000-000000000002');
     assert.match(parsed.response, /Handle empty input gracefully/);
     assert.equal(parsed.stats.commandCount, 1);
-    assert.equal(parsed.usage.input_tokens, 0);
+    assert.equal(Object.prototype.hasOwnProperty.call(parsed, 'usage'), false);
   });
 
   it('surfaces turn.failed and top-level error events cleanly as failures', () => {
@@ -444,18 +438,19 @@ describe('Codex provider invocation builder & safety guardrails', () => {
 });
 
 describe('Codex provider identity attribution', () => {
-  it('declares openai as defaultVendor and never fabricates confirmed identity from JSONL', () => {
+  it('declares openai as defaultVendor on stock config and omits confirmed identity and usage fields from JSONL output', () => {
     const provider = createCodexProvider();
     assert.equal(provider.defaultVendor, 'openai');
 
     for (const fixture of ['codex-exec-success.jsonl', 'codex-resume-success.jsonl', 'codex-review-success.jsonl']) {
       const parsed = parseCodexOutput(readFixture(fixture), '', 0);
-      assert.equal(parsed.confirmedVendor, null, fixture);
-      assert.equal(parsed.confirmedModel, null, fixture);
+      assert.equal(Object.prototype.hasOwnProperty.call(parsed, 'confirmedVendor'), false, fixture);
+      assert.equal(Object.prototype.hasOwnProperty.call(parsed, 'confirmedModel'), false, fixture);
+      assert.equal(Object.prototype.hasOwnProperty.call(parsed, 'usage'), false, fixture);
     }
   });
 
-  it('attaches requestedModel and expectedVendor attribution to every invocation builder', () => {
+  it('attaches expectedVendor and optional requestedModel attribution to every invocation builder', () => {
     const provider = createCodexProvider();
     const base = { cwd: '/workspace/example', prompt: 'Hello' };
     const builders = [
@@ -478,7 +473,8 @@ describe('Codex provider identity attribution', () => {
     ];
 
     for (const build of builders) {
-      assert.deepEqual(build({}).attribution, { expectedVendor: 'openai', requestedModel: null });
+      assert.deepEqual(build({}).attribution, { expectedVendor: 'openai' });
+      assert.equal(Object.prototype.hasOwnProperty.call(build({}).attribution, 'requestedModel'), false);
       assert.deepEqual(build({ model: ' example-model ' }).attribution, {
         expectedVendor: 'openai',
         requestedModel: 'example-model',
@@ -486,7 +482,7 @@ describe('Codex provider identity attribution', () => {
     }
   });
 
-  it('clears expectedVendor when a profile, non-stock model_provider, or endpoint override could redirect the vendor', () => {
+  it('clears defaultVendor and expectedVendor when a custom command, profile, non-stock model_provider, or endpoint override could redirect the vendor', () => {
     const provider = createCodexProvider();
     const base = { cwd: '/workspace/example', prompt: 'Hello' };
     const expectedFor = (extraConfig) =>
@@ -502,14 +498,24 @@ describe('Codex provider identity attribution', () => {
     assert.equal(expectedFor({ 'model_providers.openai.base_url': 'https://gateway.example.invalid' }), null);
     assert.equal(expectedFor({ model_verbosity: 'low' }), 'openai');
 
+    const customCommand = createCodexProvider({ command: '/opt/proxy/codex-wrapper' });
+    assert.equal(customCommand.defaultVendor, null);
+    assert.deepEqual(customCommand.buildAskInvocation(base).attribution, { expectedVendor: null });
+
     const configuredProfile = createCodexProvider({ profile: 'team' });
+    assert.equal(configuredProfile.defaultVendor, null);
     assert.equal(configuredProfile.buildAskInvocation(base).attribution.expectedVendor, null);
 
     const configuredGateway = createCodexProvider({ extraConfig: { model_provider: 'example-gateway' } });
+    assert.equal(configuredGateway.defaultVendor, null);
     assert.equal(configuredGateway.buildAskInvocation(base).attribution.expectedVendor, null);
 
     const configuredModel = createCodexProvider({ model: 'config-model' });
-    assert.equal(configuredModel.buildAskInvocation(base).attribution.requestedModel, 'config-model');
+    assert.equal(configuredModel.defaultVendor, 'openai');
+    assert.deepEqual(configuredModel.buildAskInvocation(base).attribution, {
+      expectedVendor: 'openai',
+      requestedModel: 'config-model',
+    });
   });
 
   it('derives requestedModel from extraConfig.model with the same precedence as the invocation', () => {
@@ -525,7 +531,7 @@ describe('Codex provider identity attribution', () => {
 
     // Only the exact lowercase `model` key is a model selection.
     const wrongCase = createCodexProvider({ extraConfig: { MODEL: 'ignored-model' } });
-    assert.equal(wrongCase.buildAskInvocation(base).attribution.requestedModel, null);
+    assert.equal(Object.prototype.hasOwnProperty.call(wrongCase.buildAskInvocation(base).attribution, 'requestedModel'), false);
 
     // Native review prefers an explicit review_model over the general model selection.
     const reviewer = createCodexProvider({ model: 'general-model', extraConfig: { review_model: 'review-model' } });
