@@ -17,7 +17,7 @@ Once the plugin is enabled, you stay in your primary coding agent (such as **Ant
 
 > **You:** "Ask Codex to inspect `src/auth/tokens.ts` for race conditions in token refresh."
 
-1. Your agent checks that `parley_providers` succeeds with `delegationAllowed: true`, announces the OpenAI Codex CLI route, and calls `parley_ask({ provider: "codex", cwd, prompt })`.
+1. Your agent checks that `parley_providers` succeeds with `delegationAllowed: true`, briefly tells you what it is about to ask and which qualified route it will use (for example, *"I'll ask **Codex CLI** (OpenAI, expected) to inspect `src/auth/tokens.ts` for token-refresh race conditions."*), and calls `parley_ask({ provider: "codex", cwd, prompt })`.
 2. Parley runs `codex exec -s read-only -C <cwd> --json -` with the prompt piped via `stdin`, waiting up to `45s` for an inline reply (longer reasoning turns automatically return a `jobId` to poll via `parley_job_status` instead of timing out).
 3. You get back Codex's analysis and a `sessionId`. On a follow-up (*"Ask Codex whether a single-flight promise cache would break retryable 401s"*), your agent calls `parley_resume({ provider: "codex", sessionId, cwd, prompt })` and replays any explicit `model`, `reasoningEffort`, and `profile` overrides from the first call to continue the same read-only thread.
 
@@ -25,11 +25,11 @@ Once the plugin is enabled, you stay in your primary coding agent (such as **Ant
 
 > **You:** "Convene an Agent Council on whether to move background jobs from Redis queues to Postgres `SKIP LOCKED`."
 
-1. **Verify the roster:** A formal council needs **at least two distinct, identifiable model vendors** (one seat per vendor, Chair excluded). Parley prints a one-line roster (vendor + runtime per seat) and proceeds. If delegation is not confirmed allowed (`delegationAllowed: false`, or the policy check itself fails) or fewer than two vendors qualify, it stops before launching anything and says why.
+1. **Verify and announce the roster:** A formal council needs **at least two distinct, identifiable model vendors** (one seat per vendor, Chair excluded). Once checks pass, the Chair states the council's purpose and lens alongside a compact planned-roster table (seat, agent/runtime, qualified vendor, and model/effort) and proceeds immediately. If delegation is not confirmed allowed (`delegationAllowed: false`, or the policy check itself fails) or fewer than two vendors qualify, it stops before launching anything and says why.
 2. **Freeze one neutral prompt:** Your live conversation acts as a neutral **Chair**, framing the problem and constraints once without signaling a preferred answer.
 3. **Parallel blind pass (Round 1):** The Chair dispatches independent, read-only, fresh-context seats simultaneously using that exact prompt, so no seat sees the prior conversation or peer replies.
 4. **Optional cross-examination (Round 2):** If seats materially disagree or surface different risks, each is resumed with a brief summary of the opposing view (capped at 1 round).
-5. **Chair synthesis (Round 3):** You receive a compact, attributed summary — **Council Roster** (vendor, runtime, and route evidence), **Consensus**, **Key Disagreements & Trade-offs**, and a **Recommended Decision**. If a seat is lost mid-run and fewer than two vendors remain, results are reported as individual consultations rather than a council.
+5. **Chair synthesis (Round 3):** You receive a compact, attributed summary — a reconciled **Council Roster** table (matching Round 1 plus Round 2 status, with disclosure notes if any seat failed or ran unverified), **Consensus**, **Key Disagreements & Trade-offs**, and a **Recommended Decision**. If a seat is lost mid-run and fewer than two vendors remain, results are reported as individual consultations rather than a council.
 
 ### 3. Native Code Review & Explicit Worktree Edits (`parley` skill)
 

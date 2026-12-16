@@ -80,13 +80,13 @@ Seat routes are chosen with the same precedence in both the council and direct c
 
 - Dispatch all seats in parallel where possible using the exact same frozen envelope (rubric selected from `src/council/rubrics/`: `default`, `architecture`, `debugging`, `review`).
 - Every seat answers under the same compact template: **Position**, **Key Trade-offs**, **Risks & Blind Spots**, **Concrete Recommendation**, **Confidence**.
-- Before dispatch, the Chair states the intended roster in **one line** (vendor + runtime per seat) and proceeds without asking configuration questions, unless an explicit user constraint cannot be met.
+- After Step 0 gates pass and immediately before dispatch, the Chair sends a user-visible announcement stating the council's purpose, rubric lens, and planned roster (seat ID, agent/runtime, qualified vendor, and known model/effort) in a compact host-appropriate format (such as a short sentence plus a small Markdown table), and proceeds without waiting for confirmation unless an explicit user constraint cannot be met. Discovery and job-polling calls are not narrated.
 - The Chair retains the frozen envelope and every attributed answer in private host state (never inside the shared workspace) before sharing any critiques.
 
 ### Round 2 — Symmetric Targeted Cross-Examination (Optional, Max 1 Round)
 
 - Skipped when seats already converge. Triggered only when seats materially disagree or surface non-overlapping risks that could change the decision.
-- **Equal standing:** every affected seat receives a concise summary of the opposing claim or blind spot and responds by resuming its own read-only session. If a seat cannot resume, the Chair discloses that and skips a one-sided rebuttal.
+- **Equal standing:** before resuming seats, the Chair briefly states the affected seats and the material disagreement or risk that warrants Round 2 without repeating the full roster. Every affected seat then receives a concise summary of the opposing claim or blind spot and responds by resuming its own read-only session. If a seat cannot resume, the Chair discloses that and skips a one-sided rebuttal.
 - When resuming an external seat, replay the concrete route recorded from its first turn: the same `provider`, plus any `model`, `reasoningEffort`, and `profile` that turn used. Otherwise the CLI may resume on its default provider, profile, or model and fail to find the thread or answer from a different backend.
 - Capped at **one round** by default to bound latency and overhead.
 
@@ -94,7 +94,7 @@ Seat routes are chosen with the same precedence in both the council and direct c
 
 Recount the completed answers, then present a concise, attributed synthesis:
 
-1. **Council Roster & Lens:** Rubric lens, whether Round 2 ran, and for every seat its **Vendor**, **Runtime**, **Route Evidence** (for example `stock-route expectation` or `verified host inheritance`), **Round 1 Context**, and **Round 2** participation (mentioning a requested model only when explicitly specified or relevant).
+1. **Council Roster & Lens:** Rubric lens, Round 1 context (`fresh-context`), whether Round 2 ran, and the reconciled per-seat roster matching Round 1 (**Seat**, **Agent / Runtime**, qualified **Vendor**, **Model / Effort** — updating only the model portion of external seats if `attribution.requestedModel` is returned while preserving any explicit reasoning effort — and **Round 2** status). Include a concise route-evidence disclosure note whenever a seat fails, is disqualified on recount, uses an unverified/redirected route, or has an attribution conflict.
 2. **Consensus:** Findings and recommendations independently shared across seats.
 3. **Key Disagreements & Trade-offs:** Material differences and distinct blind spots, attributed by seat.
 4. **Recommended Decision & Next Steps:** Chair decision, decisive trade-off, and immediate next step. If a critical constraint from the main conversation was omitted from the frozen envelope, disclose it transparently (or rerun affected questions with that constraint visible to all seats).

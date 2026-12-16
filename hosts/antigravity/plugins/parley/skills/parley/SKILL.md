@@ -42,7 +42,18 @@ For a cross-vendor consultation, use route evidence to establish that the intend
 
 ## Standard Workflow
 
-1. **Announce the route.** Print one line before dispatch with the intended vendor and runtime, for example “Consulting OpenAI via the external Codex CLI.” Label an expectation as such when it is unconfirmed. Proceed without a configuration questionnaire.
+1. **Announce intent and route before dispatch.** After eligibility checks pass (`parley_providers` and safety/routing gates), send one short, user-visible sentence in the same turn immediately before invoking the tool, and proceed without waiting for confirmation:
+
+   > `I'll ask **<Agent>** (<qualifiers>) to <action>.`
+
+   - **Qualifiers:** use `(OpenAI, expected)` for stock external **Codex CLI** (add `external` if a future provider's name does not end in `CLI`), `(vendor unverified)` when `defaultVendor` is `null` or redirected, and `(<Vendor>, host-native)` for a verified host-native **Antigravity** seat. Append explicit `model` or `reasoningEffort` overrides inside the parentheses when passed (for example `**Codex CLI** (OpenAI, expected; high effort)`), and omit them when using defaults.
+   - **Examples:**
+     - *Ask:* I'll ask **Codex CLI** (OpenAI, expected) to assess the caching strategy.
+     - *Follow-up (`parley_resume`):* I'll ask **Codex CLI** (OpenAI, expected) to clarify its earlier retry recommendation.
+     - *Review (`parley_review`):* I'll ask **Codex CLI** (OpenAI, expected) to review the uncommitted changes. *(Only mention committing when committing is already authorized.)*
+     - *Delegated edit (`parley_edit_worktree`):* I'll ask **Codex CLI** (OpenAI, expected) to implement the fix in an isolated worktree.
+     - *Host-native:* I'll ask **Antigravity** (Google, host-native) to independently evaluate the design.
+   - **Scope:** emit once per substantive ask, follow-up, review, or delegated edit. Never narrate `parley_providers` discovery, `parley_job_status` polling loops, or routine job management.
 2. **Pass a focused prompt.** Give the seat the exact question, relevant workspace paths, and key constraints. Supply `cwd` on external calls. Parley pipes prompts through `stdin`. Omit `model`, `reasoningEffort`, and `profile` unless the user asks for overrides so Parley can use the configured defaults.
 3. **Handle external job responses.**
    - By default, Parley waits for a `45s` response window before returning compact JSON `{ status: "running", jobId, provider, mode, elapsedMs, lastEvent }` without killing the background process.

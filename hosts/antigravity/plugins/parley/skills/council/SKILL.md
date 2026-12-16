@@ -76,7 +76,17 @@ Respond using exactly these 5 headings:
 5. Confidence (High / Medium / Low + one-sentence reason)
 ```
 
-Before dispatch, print a **single-line planned roster** naming each vendor and runtime, for example “Council roster — Google (host-native), OpenAI (external Codex CLI, expected).” Proceed without a configuration questionnaire.
+After Step 0 gates pass and immediately before dispatching Round 1, send one short, user-visible sentence stating the council's purpose and rubric lens, followed by a compact planned-roster table, and proceed in the same turn without waiting for confirmation (never narrate `parley_providers` discovery or `parley_job_status` polling):
+
+> I'll convene an Agent Council to \<purpose\> using the **\<lens\>** lens.
+
+| Seat | Agent | Vendor | Model / Effort |
+| :--- | :--- | :--- | :--- |
+| Seat 1 | Antigravity (host-native) | Google | inherited *(or `inherited (<Model>, <Effort>)`)* |
+| Seat 2 | Codex CLI (external) | OpenAI (expected) | default *(or explicit `<model> · <effort>`)* |
+
+- **Model / Effort honesty:** on a host-native seat, show `inherited (<human-readable model>, <effort>)` only when trusted host context exposes them, otherwise `inherited` (never guess or emit raw internal model slugs). On an external CLI seat, show explicit `model` and/or `reasoningEffort` when passed (for example `gpt-5.4 · high` or `default · high`), and `default` when omitted (Parley config or private CLI config may supply defaults that `parley_providers` does not expose).
+- **Vendor qualifier:** keep `(expected)` on stock external seats so unconfirmed upstream routing is never overstated.
 
 Dispatch all selected seats in parallel with the exact same frozen envelope.
 
@@ -89,7 +99,11 @@ Keep the envelope, concrete routes, attribution, answers, and run records in pri
 
 Run Round 2 only when seats materially disagree or surface different risks that could change the decision. Check that Gate 0a still holds and that every affected seat can resume its own read-only thread.
 
-Give **every affected seat equal standing**. Resume them in parallel with a concise summary of the opposing claim or blind spot. Ask whether it changes the recommendation and what evidence would settle any remaining disagreement.
+Give **every affected seat equal standing**. Before resuming seats, send one short, user-visible sentence naming the affected seats and the specific disagreement or risk — do not repeat the roster table or qualifiers — and proceed in the same turn without waiting for confirmation:
+
+> I'll ask **Seat 1 (Antigravity)** and **Seat 2 (Codex CLI)** to reassess \<specific disagreement or risk\>.
+
+Resume affected seats in parallel with a concise summary of the opposing claim or blind spot. Ask whether it changes the recommendation and what evidence would settle any remaining disagreement.
 
 - **Host-native.** Call `send_message` with the existing read-only `research` subagent's `conversationId`.
 - **External.** Call `parley_resume` with the same `provider` and `sessionId`, the workspace `cwd`, and any explicit `model`, `reasoningEffort`, and `profile` from Round 1. Replaying the concrete route keeps the seat on the same backend and model. For multiple external resumptions, use `async: true` and batch status polling.
@@ -107,7 +121,14 @@ If fewer than two distinct eligible vendors completed Round 1, report surviving 
 
 Present a concise, attributed synthesis.
 
-1. **Council Roster & Lens.** State the rubric lens and whether Round 2 ran. For each seat show **Vendor**, **Runtime** (`host-native` or `external`), **Route Evidence** (for example `OpenAI — Codex CLI, stock-route expectation` or `Google — Antigravity, verified host inheritance`), **Round 1 Context** (`fresh-context`), and **Round 2** status. Mention an explicit `requestedModel` only when the user requested it or it explains the result.
+1. **Council Roster & Lens.** Start with a one-line header (`**Lens:** <lens> · **Round 1:** fresh-context · **Round 2:** <ran | skipped>`), followed by the reconciled roster table reusing the exact Round 1 seat columns plus `Round 2`:
+
+   | Seat | Agent | Vendor | Model / Effort | Round 2 |
+   | :--- | :--- | :--- | :--- | :--- |
+   | Seat 1 | Antigravity (host-native) | Google | inherited *(or `inherited (<Model>, <Effort>)`)* | ran |
+   | Seat 2 | Codex CLI (external) | OpenAI (expected) | default | ran |
+
+   If a completed external job returns `attribution.requestedModel` that was not explicitly passed by the Chair, update only the model portion of that seat's `Model / Effort` cell to `<requestedModel> (requested)` while preserving any explicit `reasoningEffort` (for example `<requestedModel> (requested) · high`). Add a short disclosure note below the table whenever a seat failed, was disqualified on recount, ran on an unverified/redirected route (`expectedVendor: null`), or had an attribution conflict.
 2. **Consensus.** Summarize findings independently shared by eligible seats.
 3. **Key Disagreements & Trade-offs.** Attribute material differences and distinct blind spots to their seats.
 4. **Recommended Decision & Next Steps.** Give the Chair's recommendation, decisive trade-off, and immediate next step. Disclose any critical constraint omitted from the frozen envelope or rerun the affected question with it visible to every seat. Vendor diversity governs seat selection. Weigh claims on evidence so that one reproducible counterexample outweighs two seats' agreement.
