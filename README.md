@@ -74,6 +74,8 @@ npx @brunotnasc/parley doctor
 - **Upgrade or switch versions:** run `npx @brunotnasc/parley@latest setup` and reload Antigravity.
 - **Uninstall:** run `npx @brunotnasc/parley uninstall`.
 
+> **Windows PowerShell note:** If PowerShell blocks `npx.ps1` with *"running scripts is disabled on this system"*, run `npx.cmd @brunotnasc/parley setup` (and `npx.cmd @brunotnasc/parley doctor`), use Command Prompt, or enable local scripts once with `Set-ExecutionPolicy -Scope CurrentUser RemoteSigned`.
+
 ### Option B: Global install via `npm`
 
 ```bash
