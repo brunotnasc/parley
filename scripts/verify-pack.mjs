@@ -18,21 +18,20 @@ import {
   buildScrubbedGitEnv,
   createManagedWorktree,
 } from '../src/utils/worktree.mjs';
+import {
+  assertValidSha512Integrity,
+  BASELINE_FILE_REL_PATH,
+  loadBaselineRelease,
+} from './baseline.mjs';
 
 const REPO_ROOT = getRepoRoot();
 const IS_WIN = process.platform === 'win32';
-const SHA512_SRI_RE = /^sha512-[A-Za-z0-9+/]{86}==$/;
 const DEFAULT_MAX_COMPRESSED_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
 const FORBIDDEN_INSTALL_SCRIPTS = Object.freeze(['preinstall', 'install', 'postinstall']);
 
-export const BASELINE_RELEASE = Object.freeze({
-  version: '0.1.0',
-  name: '@brunotnasc/parley',
-  url: 'https://registry.npmjs.org/@brunotnasc/parley/-/parley-0.1.0.tgz',
-  integrity:
-    'sha512-EK2Dwqyb8/aLH3aJt4Uzo8UP+EXMyD5CgINSnYIs1BWKBi3htd6S4rcVIAX+Gq+aeNmr5wKXqz3xMhaQDtWeGw==',
-});
+export { loadBaselineRelease };
+export const BASELINE_RELEASE = loadBaselineRelease({ repoRoot: REPO_ROOT });
 
 function resolveNpmInvocation(env = process.env) {
   if (!IS_WIN) {
@@ -312,18 +311,7 @@ export function verifyTarballIntegrity(
   expectedIntegrity,
   { maxCompressedBytes = DEFAULT_MAX_COMPRESSED_BYTES } = {},
 ) {
-  if (typeof expectedIntegrity !== 'string' || !SHA512_SRI_RE.test(expectedIntegrity)) {
-    throw new Error(
-      `Invalid expected integrity format: "${expectedIntegrity}". Expected canonical 64-byte sha512-... SRI.`,
-    );
-  }
-  const b64 = expectedIntegrity.slice('sha512-'.length);
-  const decoded = Buffer.from(b64, 'base64');
-  if (decoded.length !== 64 || decoded.toString('base64') !== b64) {
-    throw new Error(
-      `Invalid expected integrity format: "${expectedIntegrity}". Expected canonical 64-byte sha512-... SRI.`,
-    );
-  }
+  assertValidSha512Integrity(expectedIntegrity, 'expected integrity format');
   const actual = computeTarballIntegrity(filePathOrBuffer, { maxCompressedBytes });
   if (actual !== expectedIntegrity) {
     throw new Error(`Tarball SHA-512 mismatch: expected "${expectedIntegrity}", got "${actual}".`);
@@ -567,6 +555,11 @@ export function assertCleanTarballEntries(files, label) {
     assert.ok(file !== 'AGENTS.md', `[${label}] Tarball must exclude AGENTS.md`);
     assert.ok(file !== 'scripts/verify-pack.mjs', `[${label}] Tarball must exclude scripts/verify-pack.mjs`);
     assert.ok(file !== 'scripts/release.mjs', `[${label}] Tarball must exclude scripts/release.mjs`);
+    assert.ok(file !== 'scripts/baseline.mjs', `[${label}] Tarball must exclude scripts/baseline.mjs`);
+    assert.ok(
+      file !== BASELINE_FILE_REL_PATH,
+      `[${label}] Tarball must exclude ${BASELINE_FILE_REL_PATH}`,
+    );
     assert.ok(!/(^|\/)mcp_config\.json$/.test(file), `[${label}] Tarball must exclude mcp_config.json: ${file}`);
     assert.ok(!/(^|\/)\.env(\.|$)/.test(file), `[${label}] Tarball must exclude .env* files: ${file}`);
     assert.ok(!/\.local\.[^/]+$/.test(file), `[${label}] Tarball must exclude *.local.* files: ${file}`);
@@ -750,6 +743,7 @@ export async function acquireBaselineTarball({
     for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
       try {
         const res = await fetchImpl(baseline.url, {
+          redirect: 'error',
           signal: AbortSignal.timeout(timeoutMs),
           headers: { Accept: 'application/octet-stream' },
         });

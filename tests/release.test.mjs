@@ -7,6 +7,12 @@ import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import zlib from 'node:zlib';
 import {
+  BASELINE_FILE_REL_PATH,
+  deriveBaselineTarballUrl,
+  loadBaselineRelease,
+  validateBaselineRecord,
+} from '../scripts/baseline.mjs';
+import {
   assertMinNpmVersion,
   checkRegistryPrePublish,
   compareSemver,
@@ -58,6 +64,8 @@ function runGit(cwd, args) {
 function createFixtureRepo({
   version = '0.1.0',
   pluginVersion = version,
+  baselineVersion = '0.1.0',
+  baselineIntegrity = `sha512-${Buffer.alloc(64, 0x10).toString('base64')}`,
   changelog = null,
   withOrigin = false,
 } = {}) {
@@ -66,6 +74,7 @@ function createFixtureRepo({
   const originDir = path.join(root, 'origin.git');
   fs.mkdirSync(repoDir, { recursive: true });
   fs.mkdirSync(path.join(repoDir, 'hosts', 'antigravity', 'plugins', 'parley'), { recursive: true });
+  fs.mkdirSync(path.join(repoDir, 'scripts'), { recursive: true });
 
   const pkg = {
     name: '@brunotnasc/parley',
@@ -103,6 +112,11 @@ function createFixtureRepo({
     'utf8',
   );
   fs.writeFileSync(path.join(repoDir, 'CHANGELOG.md'), changelog ?? defaultChangelog, 'utf8');
+  fs.writeFileSync(
+    path.join(repoDir, BASELINE_FILE_REL_PATH),
+    `${JSON.stringify({ version: baselineVersion, integrity: baselineIntegrity }, null, 2)}\n`,
+    'utf8',
+  );
 
   runGit(repoDir, ['init', '-b', 'master']);
   runGit(repoDir, ['config', 'user.name', 'Test Maintainer']);
@@ -197,6 +211,7 @@ describe('Release SemVer, calendar dates, CLI flag safety, and changelog parsing
     assert.throws(() => parseFlags(['--push=false']), /Boolean flag "--push" does not accept a value/);
     assert.throws(() => parseFlags(['--push=0']), /Boolean flag "--push" does not accept a value/);
     assert.throws(() => parseFlags(['--commit=false']), /Boolean flag "--commit" does not accept a value/);
+    assert.throws(() => parseFlags(['--keep-baseline=false']), /Boolean flag "--keep-baseline" does not accept a value/);
     assert.throws(() => parseFlags(['--dry-run=']), /Boolean flag "--dry-run" does not accept a value/);
     assert.throws(() => parseFlags(['--push', '--push']), /Duplicate flag "--push"/);
     assert.throws(
@@ -312,19 +327,19 @@ describe('Release SemVer, calendar dates, CLI flag safety, and changelog parsing
   });
 });
 
-describe('scripts/release.mjs prepare, verify, and tag workflows', () => {
-  it('supports prepare (default edit-only, --dry-run, --commit), verify latest-section enforcement, and RC -> RC -> stable promotion', () => {
+describe('scripts/release.mjs prepare, verify, baseline automation, and tag workflows', () => {
+  it('supports prepare (default edit-only, --dry-run, --commit), verify latest-section + baseline ordering, and RC -> RC -> stable promotion', async () => {
     const fixture = createFixtureRepo();
     try {
       // Refuses master branch and detached HEAD.
-      assert.throws(
+      await assert.rejects(
         () => prepareRelease({ repoRoot: fixture.repoDir, version: '0.1.1-rc.1', date: '2026-12-21' }),
         /Refusing to run "prepare" directly on master/,
       );
 
       const sha = runGit(fixture.repoDir, ['rev-parse', 'HEAD']);
       runGit(fixture.repoDir, ['checkout', '--detach', sha]);
-      assert.throws(
+      await assert.rejects(
         () => prepareRelease({ repoRoot: fixture.repoDir, version: '0.1.1-rc.1', date: '2026-12-21' }),
         /Detached HEAD/,
       );
@@ -332,7 +347,7 @@ describe('scripts/release.mjs prepare, verify, and tag workflows', () => {
       runGit(fixture.repoDir, ['checkout', '-b', 'release/0.1.1']);
 
       // --dry-run mutates nothing.
-      const dry = prepareRelease({
+      const dry = await prepareRelease({
         repoRoot: fixture.repoDir,
         version: '0.1.1-rc.1',
         date: '2026-12-21',
@@ -341,18 +356,23 @@ describe('scripts/release.mjs prepare, verify, and tag workflows', () => {
       });
       assert.equal(dry.dryRun, true);
       assert.equal(dry.committed, false);
+      assert.equal(dry.baseline.updated, false);
       assert.equal(JSON.parse(fs.readFileSync(path.join(fixture.repoDir, 'package.json'), 'utf8')).version, '0.1.0');
       assert.equal(runGit(fixture.repoDir, ['status', '--porcelain']), '');
 
-      // Default prepare edits files without committing.
-      const rc1 = prepareRelease({
+      // Default prepare edits files without committing; 0.1.0 -> 0.1.1-rc.1 preserves 0.1.0 baseline without network.
+      const rc1 = await prepareRelease({
         repoRoot: fixture.repoDir,
         version: '0.1.1-rc.1',
         date: '2026-12-21',
+        fetchImpl: async () => {
+          throw new Error('should not fetch when current === baseline');
+        },
       });
       assert.equal(rc1.committed, false);
       assert.equal(rc1.distTag, 'next');
       assert.equal(rc1.isPrerelease, true);
+      assert.equal(rc1.baseline.toVersion, '0.1.0');
       assert.ok(runGit(fixture.repoDir, ['status', '--porcelain']).includes('package.json'));
 
       // Verify passes on edited tree and extracts notes.
@@ -364,6 +384,7 @@ describe('scripts/release.mjs prepare, verify, and tag workflows', () => {
       });
       assert.equal(verifiedRc1.version, '0.1.1-rc.1');
       assert.equal(verifiedRc1.distTag, 'next');
+      assert.equal(verifiedRc1.baselineVersion, '0.1.0');
       assert.match(fs.readFileSync(notesFile, 'utf8'), /Automated OIDC release workflow/);
 
       runGit(fixture.repoDir, ['add', '.']);
@@ -384,12 +405,12 @@ describe('scripts/release.mjs prepare, verify, and tag workflows', () => {
       fs.writeFileSync(pluginPath, savedPlugin, 'utf8');
 
       // Preparing rc.2 with empty [Unreleased] fails.
-      assert.throws(
+      await assert.rejects(
         () => prepareRelease({ repoRoot: fixture.repoDir, version: '0.1.1-rc.2', date: '2026-12-22' }),
         /\[Unreleased\]" section is empty/,
       );
 
-      // Add a fix under [Unreleased], prepare rc.2 with --commit.
+      // Add a fix under [Unreleased], prepare rc.2 with --commit (prerelease keeps 0.1.0 baseline without network).
       const clPath = path.join(fixture.repoDir, 'CHANGELOG.md');
       const withRc2Note = fs
         .readFileSync(clPath, 'utf8')
@@ -398,23 +419,31 @@ describe('scripts/release.mjs prepare, verify, and tag workflows', () => {
       runGit(fixture.repoDir, ['add', 'CHANGELOG.md']);
       runGit(fixture.repoDir, ['commit', '-m', 'Add rc2 changelog note']);
 
-      const rc2 = prepareRelease({
+      const rc2 = await prepareRelease({
         repoRoot: fixture.repoDir,
         version: '0.1.1-rc.2',
         date: '2026-12-22',
         commit: true,
+        fetchImpl: async () => {
+          throw new Error('prerelease must not hit registry to advance baseline');
+        },
       });
       assert.equal(rc2.committed, true);
+      assert.equal(rc2.baseline.updated, false);
       assert.equal(runGit(fixture.repoDir, ['log', '-1', '--pretty=%s']), 'Release 0.1.1-rc.2');
 
-      // Promote 0.1.1-rc.2 -> 0.1.1 with EMPTY [Unreleased]: rolls up rc.1 + rc.2 and preserves RC history.
-      const stableEmpty = prepareRelease({
+      // Promote 0.1.1-rc.2 -> 0.1.1 with EMPTY [Unreleased]: rolls up rc.1 + rc.2 and preserves RC history + 0.1.0 baseline.
+      const stableEmpty = await prepareRelease({
         repoRoot: fixture.repoDir,
         version: '0.1.1',
         date: '2026-12-23',
         dryRun: true,
+        fetchImpl: async () => {
+          throw new Error('RC promotion must keep prior stable baseline without network');
+        },
       });
       assert.deepEqual(stableEmpty.promotedFromPrereleases, ['0.1.1-rc.1', '0.1.1-rc.2']);
+      assert.equal(stableEmpty.baseline.toVersion, '0.1.0');
       assert.match(stableEmpty.notes, /Automated OIDC release workflow/);
       assert.match(stableEmpty.notes, /Fix tarball check/);
 
@@ -426,7 +455,7 @@ describe('scripts/release.mjs prepare, verify, and tag workflows', () => {
       runGit(fixture.repoDir, ['add', 'CHANGELOG.md']);
       runGit(fixture.repoDir, ['commit', '-m', 'Add final fix note']);
 
-      const stable = prepareRelease({
+      const stable = await prepareRelease({
         repoRoot: fixture.repoDir,
         version: '0.1.1',
         date: '2026-12-23',
@@ -434,6 +463,7 @@ describe('scripts/release.mjs prepare, verify, and tag workflows', () => {
       });
       assert.equal(stable.committed, true);
       assert.equal(stable.distTag, 'latest');
+      assert.equal(stable.baseline.toVersion, '0.1.0');
       assert.deepEqual(stable.promotedFromPrereleases, ['0.1.1-rc.1', '0.1.1-rc.2']);
       assert.match(stable.notes, /Automated OIDC release workflow/);
       assert.match(stable.notes, /Fix tarball check/);
@@ -445,6 +475,205 @@ describe('scripts/release.mjs prepare, verify, and tag workflows', () => {
         ['0.1.1', '0.1.1-rc.2', '0.1.1-rc.1', '0.1.0'],
       );
       assert.equal(parsedCl.unreleasedBody, '');
+    } finally {
+      fixture.cleanup();
+    }
+  });
+
+  it('automatically advances scripts/verify-baseline.json on prepare from published stable versions and fails closed on errors', async () => {
+    const integrity011 = `sha512-${Buffer.alloc(64, 0x11).toString('base64')}`;
+    const integrity999 = `sha512-${Buffer.alloc(64, 0x99).toString('base64')}`;
+    const fixture = createFixtureRepo({
+      version: '0.1.1',
+      baselineVersion: '0.1.0',
+      changelog: [
+        '# Changelog',
+        '',
+        '## [Unreleased]',
+        '',
+        '### Fixed',
+        '- Next patch fix.',
+        '',
+        '## [0.1.1] - 2026-12-22',
+        '',
+        '### Added',
+        '- OIDC release automation.',
+        '',
+        '## [0.1.0] - 2026-12-13',
+        '',
+        '### Added',
+        '- Initial public release.',
+        '',
+      ].join('\n'),
+    });
+
+    try {
+      runGit(fixture.repoDir, ['checkout', '-b', 'release/0.1.2-rc.1']);
+      const headBefore = runGit(fixture.repoDir, ['rev-parse', 'HEAD']);
+
+      // verifyRelease rejects a baseline equal to a post-0.1.0 release version (must be strictly older).
+      const baselinePath = path.join(fixture.repoDir, BASELINE_FILE_REL_PATH);
+      const savedBaseline = fs.readFileSync(baselinePath, 'utf8');
+      fs.writeFileSync(
+        baselinePath,
+        `${JSON.stringify({ version: '0.1.1', integrity: integrity011 }, null, 2)}\n`,
+        'utf8',
+      );
+      assert.throws(
+        () => verifyRelease({ repoRoot: fixture.repoDir }),
+        /must be strictly older than release version "0\.1\.1"/,
+      );
+      fs.writeFileSync(baselinePath, savedBaseline, 'utf8');
+
+      // Unpublished current version fails closed with ZERO file or git mutations.
+      await assert.rejects(
+        () =>
+          prepareRelease({
+            repoRoot: fixture.repoDir,
+            version: '0.1.2-rc.1',
+            date: '2026-12-25',
+            fetchImpl: async () => ({
+              ok: true,
+              status: 200,
+              json: async () => ({ 'dist-tags': { latest: '0.1.0' }, versions: {} }),
+            }),
+          }),
+        /is not yet published on npm/,
+      );
+      assert.equal(runGit(fixture.repoDir, ['status', '--porcelain']), '');
+
+      // Malformed registry metadata (wrong tarball URL) fails closed with zero mutations.
+      await assert.rejects(
+        () =>
+          prepareRelease({
+            repoRoot: fixture.repoDir,
+            version: '0.1.2-rc.1',
+            date: '2026-12-25',
+            fetchImpl: async () => ({
+              ok: true,
+              status: 200,
+              json: async () => ({
+                'dist-tags': { latest: '0.1.1' },
+                versions: {
+                  '0.1.1': {
+                    name: '@brunotnasc/parley',
+                    version: '0.1.1',
+                    dist: {
+                      tarball: 'https://evil.example/parley-0.1.1.tgz',
+                      integrity: integrity011,
+                    },
+                  },
+                },
+              }),
+            }),
+          }),
+        /dist\.tarball/,
+      );
+      assert.equal(runGit(fixture.repoDir, ['status', '--porcelain']), '');
+
+      // Network failure fails closed with zero mutations.
+      await assert.rejects(
+        () =>
+          prepareRelease({
+            repoRoot: fixture.repoDir,
+            version: '0.1.2-rc.1',
+            date: '2026-12-25',
+            fetchImpl: async () => {
+              throw new Error('ENETUNREACH');
+            },
+          }),
+        /ENETUNREACH/,
+      );
+      assert.equal(runGit(fixture.repoDir, ['status', '--porcelain']), '');
+
+      // --keep-baseline skips network fetch and retains 0.1.0 explicitly (still validates verify-baseline.json).
+      const keptDry = await prepareRelease({
+        repoRoot: fixture.repoDir,
+        version: '0.1.2-rc.1',
+        date: '2026-12-25',
+        keepBaseline: true,
+        dryRun: true,
+        fetchImpl: async () => {
+          throw new Error('must not fetch when keepBaseline is true');
+        },
+      });
+      assert.equal(keptDry.baseline.updated, false);
+      assert.equal(keptDry.baseline.keptExplicitly, true);
+      assert.equal(keptDry.baseline.toVersion, '0.1.0');
+
+      // Registry packument has latest=0.9.9, but prepare MUST resolve exact versions["0.1.1"] (never latest).
+      const validFetch = async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          'dist-tags': { latest: '0.9.9' },
+          versions: {
+            '0.1.1': {
+              name: '@brunotnasc/parley',
+              version: '0.1.1',
+              dist: {
+                tarball: deriveBaselineTarballUrl('0.1.1'),
+                integrity: integrity011,
+              },
+            },
+            '0.9.9': {
+              name: '@brunotnasc/parley',
+              version: '0.9.9',
+              dist: {
+                tarball: deriveBaselineTarballUrl('0.9.9'),
+                integrity: integrity999,
+              },
+            },
+          },
+        }),
+      });
+
+      // --dry-run previews advancement to 0.1.1 without touching files or git.
+      const advDry = await prepareRelease({
+        repoRoot: fixture.repoDir,
+        version: '0.1.2-rc.1',
+        date: '2026-12-25',
+        commit: true,
+        dryRun: true,
+        fetchImpl: validFetch,
+      });
+      assert.equal(advDry.baseline.updated, true);
+      assert.equal(advDry.baseline.fromVersion, '0.1.0');
+      assert.equal(advDry.baseline.toVersion, '0.1.1');
+      assert.equal(advDry.baseline.integrity, integrity011);
+      assert.equal(loadBaselineRelease({ repoRoot: fixture.repoDir }).version, '0.1.0');
+      assert.equal(runGit(fixture.repoDir, ['rev-parse', 'HEAD']), headBefore);
+
+      // Real prepare --commit advances scripts/verify-baseline.json to 0.1.1 and includes it in the commit!
+      const advCommit = await prepareRelease({
+        repoRoot: fixture.repoDir,
+        version: '0.1.2-rc.1',
+        date: '2026-12-25',
+        commit: true,
+        fetchImpl: validFetch,
+      });
+      assert.equal(advCommit.committed, true);
+      assert.equal(advCommit.baseline.toVersion, '0.1.1');
+      const reloaded = loadBaselineRelease({ repoRoot: fixture.repoDir });
+      assert.equal(reloaded.version, '0.1.1');
+      assert.equal(reloaded.integrity, integrity011);
+      assert.equal(reloaded.url, deriveBaselineTarballUrl('0.1.1'));
+      const committedFiles = runGit(fixture.repoDir, [
+        'diff-tree',
+        '--no-commit-id',
+        '--name-only',
+        '-r',
+        'HEAD',
+      ])
+        .split(/\r?\n/)
+        .sort();
+      assert.deepEqual(committedFiles, [
+        'CHANGELOG.md',
+        'hosts/antigravity/plugins/parley/plugin.json',
+        'package.json',
+        'scripts/verify-baseline.json',
+      ]);
+      assert.equal(verifyRelease({ repoRoot: fixture.repoDir }).baselineVersion, '0.1.1');
     } finally {
       fixture.cleanup();
     }
@@ -1153,6 +1382,32 @@ describe('scripts/verify-pack.mjs tarball parser, manifest safety, and argument 
       () => assertCleanTarballEntries([...validAllowlist, 'scripts/release.mjs'], 'unit'),
       /must exclude scripts\/release\.mjs/,
     );
+    assert.throws(
+      () => assertCleanTarballEntries([...validAllowlist, 'scripts/baseline.mjs'], 'unit'),
+      /must exclude scripts\/baseline\.mjs/,
+    );
+    assert.throws(
+      () => assertCleanTarballEntries([...validAllowlist, 'scripts/verify-baseline.json'], 'unit'),
+      /must exclude scripts\/verify-baseline\.json/,
+    );
+
+    // Baseline schema validation rejects prereleases, extra keys, and bad integrity.
+    const validSampleSri = `sha512-${Buffer.alloc(64, 0x33).toString('base64')}`;
+    const derived = validateBaselineRecord({ version: '0.1.1', integrity: validSampleSri });
+    assert.equal(derived.name, '@brunotnasc/parley');
+    assert.equal(derived.url, 'https://registry.npmjs.org/@brunotnasc/parley/-/parley-0.1.1.tgz');
+    assert.throws(
+      () => validateBaselineRecord({ version: '0.1.1-rc.1', integrity: validSampleSri }),
+      /Expected a stable SemVer/,
+    );
+    assert.throws(
+      () => validateBaselineRecord({ version: '0.1.1', integrity: validSampleSri, url: 'https://evil.test/x.tgz' }),
+      /unexpected key "url"/,
+    );
+    assert.throws(
+      () => validateBaselineRecord({ version: '0.1.1', integrity: 'sha512-bad' }),
+      /canonical 64-byte sha512/,
+    );
 
     assert.throws(
       () => assertSafePackageManifest({ scripts: { postinstall: 'echo pwn' } }, 'unit'),
@@ -1331,8 +1586,10 @@ describe('scripts/verify-pack.mjs tarball parser, manifest safety, and argument 
       ]);
       const sampleBuf = fs.readFileSync(sampleTarPath);
       const sampleIntegrity = computeTarballIntegrity(sampleBuf);
+      // Use a fully independent synthetic baseline fixture so future baseline updates cannot break this test.
       const customBaseline = {
-        ...BASELINE_RELEASE,
+        name: '@brunotnasc/parley',
+        version: '0.1.0',
         url: 'https://registry.example.test/@brunotnasc/parley/-/parley-0.1.0.tgz',
         integrity: sampleIntegrity,
       };
@@ -1355,8 +1612,9 @@ describe('scripts/verify-pack.mjs tarball parser, manifest safety, and argument 
         },
       });
 
-      // Transient network error + HTTP 503 -> succeeds on attempt 3 and writes exact verified bytes.
+      // Transient network error + HTTP 503 -> succeeds on attempt 3, passes redirect:'error', and writes exact verified bytes.
       let attempts = 0;
+      const seenRedirectModes = [];
       const destPath = path.join(tmpDir, 'downloaded-0.1.0.tgz');
       const ok = await acquireBaselineTarball({
         destPath,
@@ -1364,7 +1622,8 @@ describe('scripts/verify-pack.mjs tarball parser, manifest safety, and argument 
         maxAttempts: 3,
         baseDelayMs: 0,
         sleepImpl: noSleep,
-        fetchImpl: async () => {
+        fetchImpl: async (_url, init) => {
+          seenRedirectModes.push(init?.redirect);
           attempts += 1;
           if (attempts === 1) throw new Error('ECONNRESET');
           if (attempts === 2) return makeStreamResponse([], 503);
@@ -1372,6 +1631,7 @@ describe('scripts/verify-pack.mjs tarball parser, manifest safety, and argument 
         },
       });
       assert.equal(attempts, 3);
+      assert.deepEqual(seenRedirectModes, ['error', 'error', 'error']);
       assert.equal(ok.version, '0.1.0');
       assert.deepEqual(fs.readFileSync(destPath), sampleBuf);
 

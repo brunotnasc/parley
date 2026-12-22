@@ -11,6 +11,15 @@ import path from 'node:path';
 import { getRepoRoot } from '../src/utils/config.mjs';
 import { isMainModule } from '../src/utils/entry.mjs';
 import { resolveCommand } from '../src/utils/exec.mjs';
+import {
+  assertValidSha512Integrity,
+  BASELINE_FILE_REL_PATH,
+  deriveBaselineTarballUrl,
+  loadBaselineRelease,
+  writeBaselineRelease,
+} from './baseline.mjs';
+
+export { assertValidSha512Integrity };
 
 export const PACKAGE_NAME = '@brunotnasc/parley';
 export const EXPECTED_REPOSITORY_URL = 'git+https://github.com/brunotnasc/parley.git';
@@ -35,12 +44,19 @@ const CANONICAL_CATEGORIES = Object.freeze([
   'Security',
 ]);
 
-const BOOLEAN_FLAGS = new Set(['commit', 'push', 'dry-run', 'json', 'prerelease', 'help']);
+const BOOLEAN_FLAGS = new Set([
+  'commit',
+  'push',
+  'dry-run',
+  'json',
+  'prerelease',
+  'keep-baseline',
+  'help',
+]);
 const CORE_SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(.+))?$/;
 const PRERELEASE_IDENT_RE = /^(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)$/;
 const NUMERIC_IDENT_RE = /^(?:0|[1-9]\d*)$/;
 const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-const SHA512_SRI_RE = /^sha512-[A-Za-z0-9+/]{86}==$/;
 const SAFE_REMOTE_RE = /^[A-Za-z0-9._/@:+-]+$/;
 const CHANGELOG_HEADING_RE = /^## \[([^\]]+)\](.*)$/;
 const CHANGELOG_RELEASED_TAIL_RE = /^ - (\d{4}-\d{2}-\d{2})$/;
@@ -506,6 +522,19 @@ export function verifyRelease({ repoRoot = getRepoRoot(), tag = null, notesOut =
     );
   }
 
+  const baseline = loadBaselineRelease({ repoRoot });
+  const baselineCmp = compareSemver(baseline.version, parsedVersion);
+  if (baselineCmp > 0) {
+    throw new Error(
+      `${BASELINE_FILE_REL_PATH} version "${baseline.version}" cannot be newer than manifest version "${parsedVersion.raw}".`,
+    );
+  }
+  if (parsedVersion.raw !== '0.1.0' && baselineCmp === 0) {
+    throw new Error(
+      `${BASELINE_FILE_REL_PATH} version "${baseline.version}" must be strictly older than release version "${parsedVersion.raw}".`,
+    );
+  }
+
   if (notesOut) {
     fs.mkdirSync(path.dirname(path.resolve(notesOut)), { recursive: true });
     fs.writeFileSync(notesOut, `${latestSection.body.trim()}\n`, 'utf8');
@@ -519,6 +548,7 @@ export function verifyRelease({ repoRoot = getRepoRoot(), tag = null, notesOut =
     date: latestSection.date,
     distTag: parsedVersion.distTag,
     isPrerelease: parsedVersion.isPrerelease,
+    baselineVersion: baseline.version,
     notes: latestSection.body.trim(),
   };
 }
@@ -526,14 +556,20 @@ export function verifyRelease({ repoRoot = getRepoRoot(), tag = null, notesOut =
 /**
  * Prepares a release on a non-master release branch:
  * bumps package.json + plugin.json, stamps CHANGELOG.md (supporting RC-to-stable promotion),
- * and optionally creates a plain imperative `Release X.Y.Z` commit when `commit: true`.
+ * advances `scripts/verify-baseline.json` when preparing from a newly published stable version
+ * (unless `keepBaseline: true`), and optionally creates a plain imperative `Release X.Y.Z`
+ * commit when `commit: true`.
  */
-export function prepareRelease({
+export async function prepareRelease({
   repoRoot = getRepoRoot(),
   version,
   date = getTodayUtcDate(),
   commit = false,
   dryRun = false,
+  keepBaseline = false,
+  registryUrl = DEFAULT_REGISTRY_URL,
+  timeoutMs = DEFAULT_REGISTRY_TIMEOUT_MS,
+  fetchImpl = fetch,
   git = createGitRunner(repoRoot),
 } = {}) {
   const target = parseSemver(version);
@@ -551,6 +587,12 @@ export function prepareRelease({
   }
   assertCleanGitTree(git);
 
+  const headRes = git(['rev-parse', 'HEAD']);
+  if (headRes.status !== 0 || !headRes.stdout.trim()) {
+    throw new Error(`Unable to resolve HEAD: ${headRes.stderr.trim()}`);
+  }
+  const headShaBefore = headRes.stdout.trim().toLowerCase();
+
   const pkgPath = path.join(repoRoot, 'package.json');
   const pluginPath = path.join(repoRoot, PLUGIN_MANIFEST_REL_PATH);
   const changelogPath = path.join(repoRoot, 'CHANGELOG.md');
@@ -558,6 +600,7 @@ export function prepareRelease({
   const pkg = readJsonFile(pkgPath);
   const plugin = readJsonFile(pluginPath);
   const current = parseSemver(pkg.version);
+  const currentBaseline = loadBaselineRelease({ repoRoot });
 
   if (plugin.version !== pkg.version) {
     throw new Error(
@@ -607,6 +650,64 @@ export function prepareRelease({
     );
   }
 
+  // Advance scripts/verify-baseline.json automatically when moving off a published stable release
+  // newer than the pinned baseline, unless --keep-baseline is explicitly requested.
+  const needsBaselineAdvance =
+    !current.isPrerelease && compareSemver(current, currentBaseline.version) > 0;
+  let nextBaseline = null;
+  if (needsBaselineAdvance && !keepBaseline) {
+    const packument = await fetchPackument({
+      packageName: PACKAGE_NAME,
+      registryUrl,
+      timeoutMs,
+      fetchImpl,
+    });
+    const { versions } = validatePackumentShape(packument);
+    const publishedMeta = versions[current.raw];
+    if (!isPlainObject(publishedMeta)) {
+      throw new Error(
+        `Cannot advance ${BASELINE_FILE_REL_PATH}: "${PACKAGE_NAME}@${current.raw}" is not yet published on npm. ` +
+          `Publish ${current.raw} first or pass --keep-baseline to explicitly retain "${currentBaseline.version}".`,
+      );
+    }
+    if (publishedMeta.name !== PACKAGE_NAME) {
+      throw new Error(
+        `Malformed registry metadata for "${current.raw}": name "${publishedMeta.name}" != "${PACKAGE_NAME}".`,
+      );
+    }
+    if (publishedMeta.version !== current.raw) {
+      throw new Error(
+        `Malformed registry metadata for "${current.raw}": version "${publishedMeta.version}" != "${current.raw}".`,
+      );
+    }
+    const expectedTarballUrl = deriveBaselineTarballUrl(current.raw);
+    if (publishedMeta?.dist?.tarball !== expectedTarballUrl) {
+      throw new Error(
+        `Malformed registry metadata for "${current.raw}": dist.tarball "${publishedMeta?.dist?.tarball}" != "${expectedTarballUrl}".`,
+      );
+    }
+    const publishedIntegrity = assertValidSha512Integrity(
+      publishedMeta?.dist?.integrity,
+      `registry dist.integrity for ${current.raw}`,
+    );
+    nextBaseline = { version: current.raw, integrity: publishedIntegrity };
+
+    // Reverify Git branch, HEAD, and clean working tree after the network await before mutating files.
+    if (!dryRun) {
+      const branchAfter = getCurrentBranchOrThrow(git);
+      if (branchAfter !== branch) {
+        throw new Error(
+          `Branch changed during prepare ("${branch}" -> "${branchAfter}"). Aborting without writing files.`,
+        );
+      }
+      const headAfterRes = git(['rev-parse', 'HEAD']);
+      if (headAfterRes.status !== 0 || headAfterRes.stdout.trim().toLowerCase() !== headShaBefore) {
+        throw new Error('HEAD changed during prepare. Aborting without writing files.');
+      }
+      assertCleanGitTree(git);
+    }
+  }
+
   const updatedSections = [
     {
       version: target.raw,
@@ -629,15 +730,24 @@ export function prepareRelease({
     writeJsonFile(pkgPath, { ...pkg, version: target.raw });
     writeJsonFile(pluginPath, { ...plugin, version: target.raw });
     fs.writeFileSync(changelogPath, updatedChangelog, 'utf8');
+    if (nextBaseline) {
+      writeBaselineRelease({
+        repoRoot,
+        version: nextBaseline.version,
+        integrity: nextBaseline.integrity,
+      });
+    }
 
     if (commit) {
-      const addRes = git([
-        'add',
-        '--',
+      const filesToStage = [
         'package.json',
         PLUGIN_MANIFEST_REL_PATH.replace(/\\/g, '/'),
         'CHANGELOG.md',
-      ]);
+      ];
+      if (nextBaseline) {
+        filesToStage.push(BASELINE_FILE_REL_PATH);
+      }
+      const addRes = git(['add', '--', ...filesToStage]);
       if (addRes.status !== 0) {
         throw new Error(`git add failed: ${addRes.stderr.trim()}`);
       }
@@ -658,6 +768,13 @@ export function prepareRelease({
     distTag: target.distTag,
     isPrerelease: target.isPrerelease,
     promotedFromPrereleases,
+    baseline: {
+      fromVersion: currentBaseline.version,
+      toVersion: nextBaseline ? nextBaseline.version : currentBaseline.version,
+      integrity: nextBaseline ? nextBaseline.integrity : currentBaseline.integrity,
+      updated: Boolean(nextBaseline),
+      keptExplicitly: Boolean(needsBaselineAdvance && keepBaseline),
+    },
     committed: Boolean(commit && !dryRun),
     willCommit: Boolean(commit),
     commitMessage,
@@ -829,18 +946,6 @@ export function computeFileIntegrity(filePath, { maxBytes = DEFAULT_MAX_TARBALL_
   }
   const digest = crypto.createHash('sha512').update(fs.readFileSync(filePath)).digest('base64');
   return `sha512-${digest}`;
-}
-
-export function assertValidSha512Integrity(integrity, label = 'expected integrity digest') {
-  if (typeof integrity !== 'string' || !SHA512_SRI_RE.test(integrity)) {
-    throw new Error(`Invalid ${label}: "${integrity}". Expected canonical 64-byte sha512-... SRI.`);
-  }
-  const b64 = integrity.slice('sha512-'.length);
-  const decoded = Buffer.from(b64, 'base64');
-  if (decoded.length !== 64 || decoded.toString('base64') !== b64) {
-    throw new Error(`Invalid ${label}: "${integrity}". Expected canonical 64-byte sha512-... SRI.`);
-  }
-  return integrity;
 }
 
 export function assertMinNpmVersion(versionString, minVersion = MIN_OIDC_NPM_VERSION) {
@@ -1361,7 +1466,7 @@ function assertAllowedFlags(flags, allowed) {
 function formatHelp() {
   return [
     'Usage:',
-    '  node scripts/release.mjs prepare <version> [--date YYYY-MM-DD] [--commit] [--dry-run] [--json]',
+    '  node scripts/release.mjs prepare <version> [--date YYYY-MM-DD] [--commit] [--keep-baseline] [--dry-run] [--json]',
     '  node scripts/release.mjs verify [--tag vX.Y.Z] [--notes-out <path>] [--json]',
     '  node scripts/release.mjs tag [version] [--push] [--dry-run] [--remote origin] [--json]',
     '  node scripts/release.mjs hash <filePath>',
@@ -1420,26 +1525,34 @@ export async function runReleaseCli(argv, { repoRoot = getRepoRoot(), stdout = c
   }
 
   if (command === 'prepare') {
-    assertAllowedFlags(flags, ['date', 'commit', 'dry-run', 'json']);
+    assertAllowedFlags(flags, ['date', 'commit', 'keep-baseline', 'dry-run', 'registry-url', 'json']);
     if (positionals.length !== 1) {
       throw new Error('prepare requires exactly one <version> argument.');
     }
-    const result = prepareRelease({
+    const result = await prepareRelease({
       repoRoot,
       version: positionals[0],
       date: flags.has('date') ? String(flags.get('date')) : getTodayUtcDate(),
       commit: flags.get('commit') === true,
       dryRun: flags.get('dry-run') === true,
+      keepBaseline: flags.get('keep-baseline') === true,
+      registryUrl: flags.has('registry-url') ? String(flags.get('registry-url')) : DEFAULT_REGISTRY_URL,
     });
     if (flags.get('json') === true) {
       stdout(JSON.stringify(result));
     } else {
       const prefix = result.dryRun ? '[DRY-RUN] ' : '[OK] ';
+      const baselineNote = result.baseline.updated
+        ? ` (baseline ${result.baseline.fromVersion} -> ${result.baseline.toVersion})`
+        : result.baseline.keptExplicitly
+          ? ` (WARNING: --keep-baseline retained ${result.baseline.fromVersion})`
+          : '';
       stdout(
         `${prefix}Prepared ${result.version} (${result.distTag}) on branch ${result.branch}` +
           (result.promotedFromPrereleases.length > 0
             ? ` (promoted from ${result.promotedFromPrereleases.join(', ')})`
             : '') +
+          baselineNote +
           (result.committed
             ? ` and committed "${result.commitMessage}".`
             : result.willCommit
