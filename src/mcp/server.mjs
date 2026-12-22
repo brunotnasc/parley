@@ -200,36 +200,110 @@ export function createParleyTools({
 
   // Token-owned in-memory single-server reservations prevent overlapping turns on the same
   // session (including read-only parley_resume vs writable parley_edit_worktree) or worktree.
+  // Session keys track sets of active owner tokens so overlapping emitted sessions remain locked
+  // until every owning turn settles regardless of completion order.
   const activeWorktrees = new Map();
   const activeSessions = new Map();
+  const unresolvedSessionOwners = new Map();
 
-  const normalizeSessionKey = (providerId, sessionId) =>
-    `${providerId}:${String(sessionId).trim().toLowerCase()}`;
+  const normalizeSessionKey = (provider, sessionId) => {
+    const raw = String(sessionId).trim();
+    if (!raw) {
+      throw new Error(
+        `Session ID for provider "${provider?.id ?? 'unknown'}" must be a non-empty string.`,
+      );
+    }
+    let normalized = raw;
+    if (typeof provider?.normalizeSessionId === 'function') {
+      const candidate = provider.normalizeSessionId(raw);
+      if (typeof candidate !== 'string' || candidate.trim().length === 0) {
+        throw new Error(
+          `Provider "${provider.id}" normalizeSessionId() must return a non-empty string.`,
+        );
+      }
+      normalized = candidate.trim();
+    }
+    return JSON.stringify([provider.id, normalized]);
+  };
+
+  const hasOtherOwner = (ownerSet, owner) => {
+    if (!ownerSet || ownerSet.size === 0) return false;
+    for (const token of ownerSet) {
+      if (token !== owner) return true;
+    }
+    return false;
+  };
+
+  const addOwner = (map, key, owner) => {
+    let set = map.get(key);
+    if (!set) {
+      set = new Set();
+      map.set(key, set);
+    }
+    set.add(owner);
+  };
+
+  const removeOwner = (map, key, owner) => {
+    const set = map.get(key);
+    if (!set) return;
+    set.delete(owner);
+    if (set.size === 0) {
+      map.delete(key);
+    }
+  };
 
   const createTurnReservation = () => {
     const owner = Symbol('parley-turn');
     const ownedSessionKeys = new Set();
+    const ownedUnresolvedProviders = new Set();
     const ownedWorktreeKeys = new Set();
 
     return {
-      reserveSession(providerId, sessionId) {
-        const key = normalizeSessionKey(providerId, sessionId);
-        const existing = activeSessions.get(key);
-        if (existing !== undefined && existing !== owner) {
+      reserveSession(provider, sessionId) {
+        const key = normalizeSessionKey(provider, sessionId);
+        if (hasOtherOwner(unresolvedSessionOwners.get(provider.id), owner)) {
           throw new Error(
-            `Session "${String(sessionId).trim()}" on provider "${providerId}" already has an active turn in progress.`,
+            `Provider "${provider.id}" has an active turn with an unresolved session ID; wait for it to finish before continuing a session.`,
           );
         }
-        activeSessions.set(key, owner);
+        if (hasOtherOwner(activeSessions.get(key), owner)) {
+          throw new Error(
+            `Session "${String(sessionId).trim()}" on provider "${provider.id}" already has an active turn in progress.`,
+          );
+        }
+        addOwner(activeSessions, key, owner);
         ownedSessionKeys.add(key);
       },
-      attachEmittedSession(providerId, sessionId) {
+      assertExclusiveSession(provider, sessionId) {
         if (!sessionId) return;
-        const key = normalizeSessionKey(providerId, sessionId);
-        if (!activeSessions.has(key)) {
-          activeSessions.set(key, owner);
-          ownedSessionKeys.add(key);
+        const key = normalizeSessionKey(provider, sessionId);
+        if (hasOtherOwner(unresolvedSessionOwners.get(provider.id), owner)) {
+          throw new Error(
+            `Provider "${provider.id}" has an active turn with an unresolved session ID; wait for it to finish before continuing a session.`,
+          );
         }
+        if (hasOtherOwner(activeSessions.get(key), owner)) {
+          throw new Error(
+            `Session "${String(sessionId).trim()}" on provider "${provider.id}" already has an active turn in progress.`,
+          );
+        }
+      },
+      attachEmittedSession(provider, sessionId) {
+        if (typeof sessionId !== 'string' || sessionId.trim().length === 0) return;
+        let key;
+        try {
+          key = normalizeSessionKey(provider, sessionId);
+        } catch {
+          // Normalization failed on an already-running child's emitted session ID.
+          // Fail closed conservatively: record both the raw trimmed key AND a provider-level
+          // unresolved owner token so no continuation on this provider can bypass exclusion
+          // if the normalizer later recovers with a different canonical form.
+          key = JSON.stringify([provider.id, sessionId.trim()]);
+          addOwner(unresolvedSessionOwners, provider.id, owner);
+          ownedUnresolvedProviders.add(provider.id);
+        }
+        addOwner(activeSessions, key, owner);
+        ownedSessionKeys.add(key);
       },
       reserveWorktree(canonicalWorktreePath) {
         const key = normalizePathKey(canonicalWorktreePath);
@@ -244,11 +318,13 @@ export function createParleyTools({
       },
       releaseAll() {
         for (const key of ownedSessionKeys) {
-          if (activeSessions.get(key) === owner) {
-            activeSessions.delete(key);
-          }
+          removeOwner(activeSessions, key, owner);
         }
         ownedSessionKeys.clear();
+        for (const providerId of ownedUnresolvedProviders) {
+          removeOwner(unresolvedSessionOwners, providerId, owner);
+        }
+        ownedUnresolvedProviders.clear();
         for (const key of ownedWorktreeKeys) {
           if (activeWorktrees.get(key) === owner) {
             activeWorktrees.delete(key);
@@ -337,7 +413,7 @@ export function createParleyTools({
             provider,
             action: 'ask',
             invocation,
-            onSessionId: (sid) => reservation.attachEmittedSession(provider.id, sid),
+            onSessionId: (sid) => reservation.attachEmittedSession(provider, sid),
             onCleanup: () => reservation.releaseAll(),
             asyncMode: Boolean(args.async),
             waitMs: args.waitMs,
@@ -388,7 +464,7 @@ export function createParleyTools({
         const trimmedSessionId = args.sessionId.trim();
         const reservation = createTurnReservation();
         // Reserve synchronously before the first await so concurrent turns cannot race.
-        reservation.reserveSession(provider.id, trimmedSessionId);
+        reservation.reserveSession(provider, trimmedSessionId);
         let handedOff = false;
         try {
           const inGitRepo = await checkGitRepo(args.cwd, { signal: ctx?.signal, env: effectiveEnv });
@@ -401,13 +477,14 @@ export function createParleyTools({
             mode: 'read-only',
             skipGitRepoCheck: !inGitRepo,
           });
+          reservation.assertExclusiveSession(provider, trimmedSessionId);
           handedOff = true;
           const snapshot = await jobManager.startJob({
             provider,
             action: 'resume',
             invocation,
             initialSessionId: trimmedSessionId,
-            onSessionId: (sid) => reservation.attachEmittedSession(provider.id, sid),
+            onSessionId: (sid) => reservation.attachEmittedSession(provider, sid),
             onCleanup: () => reservation.releaseAll(),
             asyncMode: Boolean(args.async),
             waitMs: args.waitMs,
@@ -480,7 +557,7 @@ export function createParleyTools({
             provider,
             action: 'review',
             invocation,
-            onSessionId: (sid) => reservation.attachEmittedSession(provider.id, sid),
+            onSessionId: (sid) => reservation.attachEmittedSession(provider, sid),
             onCleanup: () => reservation.releaseAll(),
             asyncMode: Boolean(args.async),
             waitMs: args.waitMs,
@@ -570,7 +647,7 @@ export function createParleyTools({
         const reservation = createTurnReservation();
         // Reserve synchronously before the first await so concurrent calls cannot race.
         if (trimmedSessionId) {
-          reservation.reserveSession(provider.id, trimmedSessionId);
+          reservation.reserveSession(provider, trimmedSessionId);
         }
 
         let created = null;
@@ -664,6 +741,9 @@ export function createParleyTools({
             onPreSpawnRollback = created.removePreSpawnWorktree;
           }
 
+          if (trimmedSessionId) {
+            reservation.assertExclusiveSession(provider, trimmedSessionId);
+          }
           handedOff = true;
           const snapshot = await jobManager.startJob({
             provider,
@@ -672,7 +752,7 @@ export function createParleyTools({
             initialSessionId: trimmedSessionId,
             worktree: worktreeMeta,
             initialWarnings,
-            onSessionId: (sid) => reservation.attachEmittedSession(provider.id, sid),
+            onSessionId: (sid) => reservation.attachEmittedSession(provider, sid),
             onPreSpawnRollback,
             onCleanup: () => reservation.releaseAll(),
             asyncMode: Boolean(args.async),

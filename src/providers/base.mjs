@@ -16,6 +16,9 @@
  * - buildWorktreeEditInvocation(opts): InvocationSpec
  * - buildWorktreeResumeInvocation(opts): InvocationSpec
  * - parseOutput(stdout, stderr, exitCode): ParsedProviderOutput
+ * - normalizeSessionId?(sessionId): string (optional deterministic, synchronous
+ *   normalization used for in-memory session reservation keys; defaults to
+ *   trimmed exact-case identity when omitted)
  *
  * Optional identity attribution (passive metadata; Parley never routes on it):
  * - InvocationSpec.attribution?: { expectedVendor: string | null, requestedModel?: string | null }
@@ -56,6 +59,12 @@ export function assertProviderAdapter(adapter) {
     if (typeof adapter.capabilities[key] !== 'boolean') {
       throw new Error(`Provider "${adapter.id}" capability \`${key}\` must be a boolean.`);
     }
+  }
+  if (
+    adapter.normalizeSessionId !== undefined &&
+    typeof adapter.normalizeSessionId !== 'function'
+  ) {
+    throw new Error(`Provider "${adapter.id}" \`normalizeSessionId\` must be a function when provided.`);
   }
   for (const method of ['detect', 'parseOutput']) {
     if (typeof adapter[method] !== 'function') {

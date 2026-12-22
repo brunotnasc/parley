@@ -722,4 +722,17 @@ describe('Codex provider authentication detection', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('normalizes canonical UUID session IDs case-insensitively while preserving non-UUID casing', () => {
+    const provider = createCodexProvider();
+    assert.equal(
+      provider.normalizeSessionId('  AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE  '),
+      'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    );
+    assert.equal(provider.normalizeSessionId('  CustomSession-ABC  '), 'CustomSession-ABC');
+    assert.equal(
+      provider.normalizeSessionId('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'),
+      'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
+    );
+  });
 });

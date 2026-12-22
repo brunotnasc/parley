@@ -731,6 +731,11 @@ export function createCodexProvider(providerConfig = {}) {
 
     createOutputParser: createCodexOutputParser,
 
+    normalizeSessionId(sessionId) {
+      const trimmed = String(sessionId).trim();
+      return CANONICAL_UUID_RE.test(trimmed) ? trimmed.toLowerCase() : trimmed;
+    },
+
     extractEventSummary(line) {
       const event = parseCodexJsonLine(line);
       if (!event) return null;

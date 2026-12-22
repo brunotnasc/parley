@@ -24,9 +24,13 @@ import {
   verifyRelease,
 } from '../scripts/release.mjs';
 import {
+  acquireBaselineTarball,
   assertCleanTarballEntries,
   assertSafePackageManifest,
+  BASELINE_RELEASE,
+  buildIsolatedFixtureGitEnv,
   computeTarballIntegrity,
+  initIsolatedFixtureRepo,
   parseVerifyPackArgs,
   readTarballEntries,
   verifyExternalTarball,
@@ -39,6 +43,7 @@ const REPO_ROOT = path.resolve(__dirname, '..');
 function runGit(cwd, args) {
   const res = spawnSync('git', args, {
     cwd,
+    env: buildIsolatedFixtureGitEnv(process.env, path.dirname(cwd)),
     encoding: 'utf8',
     shell: false,
     windowsHide: true,
@@ -102,6 +107,8 @@ function createFixtureRepo({
   runGit(repoDir, ['init', '-b', 'master']);
   runGit(repoDir, ['config', 'user.name', 'Test Maintainer']);
   runGit(repoDir, ['config', 'user.email', 'test@example.com']);
+  runGit(repoDir, ['config', 'commit.gpgsign', 'false']);
+  runGit(repoDir, ['config', 'tag.gpgsign', 'false']);
   runGit(repoDir, ['add', '.']);
   runGit(repoDir, ['commit', '-m', 'Initial fixture commit']);
 
@@ -1129,9 +1136,18 @@ describe('scripts/verify-pack.mjs tarball parser, manifest safety, and argument 
     const sampleSri = `sha512-${'A'.repeat(86)}==`;
     assert.throws(() => parseVerifyPackArgs(['--expected-integrity', sampleSri]), /requires "--tarball/);
     assert.throws(() => parseVerifyPackArgs(['--unknown']), /Unknown verify-pack argument/);
-    const parsed = parseVerifyPackArgs(['--tarball', 'pkg.tgz', '--expected-integrity', sampleSri]);
+    assert.throws(() => parseVerifyPackArgs(['--tarball', 'a.tgz', '--tarball', 'b.tgz']), /Duplicate verify-pack argument/);
+    const parsed = parseVerifyPackArgs([
+      '--tarball',
+      'pkg.tgz',
+      '--expected-integrity',
+      sampleSri,
+      '--baseline-tarball',
+      'base.tgz',
+    ]);
     assert.equal(parsed.expectedIntegrity, sampleSri);
     assert.ok(parsed.tarballPath.endsWith('pkg.tgz'));
+    assert.ok(parsed.baselineTarballPath.endsWith('base.tgz'));
 
     assert.throws(
       () => assertCleanTarballEntries([...validAllowlist, 'scripts/release.mjs'], 'unit'),
@@ -1291,6 +1307,352 @@ describe('scripts/verify-pack.mjs tarball parser, manifest safety, and argument 
         () => verifyExternalTarball(badManifestTar, null, validAllowlist, { repoRoot: REPO_ROOT }),
         /must not declare "postinstall"/,
       );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('acquires baseline tarballs with streaming size bounds, retries on transient errors, and immediate integrity/4xx rejection', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-baseline-unit-'));
+    const noSleep = async () => {};
+    try {
+      const sampleTarPath = path.join(tmpDir, 'sample-0.1.0.tgz');
+      writeGzipTarball(sampleTarPath, [
+        buildUstarEntry({
+          name: 'package/package.json',
+          content: Buffer.from(
+            JSON.stringify({ name: '@brunotnasc/parley', version: '0.1.0' }),
+          ),
+        }),
+        buildUstarEntry({
+          name: 'package/hosts/antigravity/plugins/parley/plugin.json',
+          content: Buffer.from(JSON.stringify({ version: '0.1.0' })),
+        }),
+      ]);
+      const sampleBuf = fs.readFileSync(sampleTarPath);
+      const sampleIntegrity = computeTarballIntegrity(sampleBuf);
+      const customBaseline = {
+        ...BASELINE_RELEASE,
+        url: 'https://registry.example.test/@brunotnasc/parley/-/parley-0.1.0.tgz',
+        integrity: sampleIntegrity,
+      };
+
+      const makeStreamResponse = (chunks, status = 200) => ({
+        ok: status >= 200 && status < 300,
+        status,
+        body: {
+          getReader() {
+            let idx = 0;
+            return {
+              async read() {
+                if (idx >= chunks.length) return { done: true, value: undefined };
+                return { done: false, value: chunks[idx++] };
+              },
+              async cancel() {},
+              releaseLock() {},
+            };
+          },
+        },
+      });
+
+      // Transient network error + HTTP 503 -> succeeds on attempt 3 and writes exact verified bytes.
+      let attempts = 0;
+      const destPath = path.join(tmpDir, 'downloaded-0.1.0.tgz');
+      const ok = await acquireBaselineTarball({
+        destPath,
+        baseline: customBaseline,
+        maxAttempts: 3,
+        baseDelayMs: 0,
+        sleepImpl: noSleep,
+        fetchImpl: async () => {
+          attempts += 1;
+          if (attempts === 1) throw new Error('ECONNRESET');
+          if (attempts === 2) return makeStreamResponse([], 503);
+          return makeStreamResponse([sampleBuf.subarray(0, 64), sampleBuf.subarray(64)]);
+        },
+      });
+      assert.equal(attempts, 3);
+      assert.equal(ok.version, '0.1.0');
+      assert.deepEqual(fs.readFileSync(destPath), sampleBuf);
+
+      // Non-retryable HTTP 404 fails on attempt 1 without retries.
+      let notFoundCalls = 0;
+      await assert.rejects(
+        () =>
+          acquireBaselineTarball({
+            baseline: customBaseline,
+            maxAttempts: 3,
+            baseDelayMs: 0,
+            sleepImpl: noSleep,
+            fetchImpl: async () => {
+              notFoundCalls += 1;
+              return makeStreamResponse([], 404);
+            },
+          }),
+        /HTTP 404/,
+      );
+      assert.equal(notFoundCalls, 1);
+
+      // Streaming oversized body fails immediately regardless of Content-Length.
+      let oversizedCalls = 0;
+      await assert.rejects(
+        () =>
+          acquireBaselineTarball({
+            baseline: customBaseline,
+            maxAttempts: 3,
+            baseDelayMs: 0,
+            maxCompressedBytes: 64,
+            sleepImpl: noSleep,
+            fetchImpl: async () => {
+              oversizedCalls += 1;
+              return makeStreamResponse([Buffer.alloc(40, 1), Buffer.alloc(40, 2)]);
+            },
+          }),
+        /exceeded maximum allowed size/,
+      );
+      assert.equal(oversizedCalls, 1);
+
+      // Integrity mismatch fails immediately (no retries) and does not write destPath.
+      const badDest = path.join(tmpDir, 'should-not-exist.tgz');
+      let mismatchCalls = 0;
+      await assert.rejects(
+        () =>
+          acquireBaselineTarball({
+            destPath: badDest,
+            baseline: { ...customBaseline, integrity: `sha512-${'A'.repeat(86)}==` },
+            maxAttempts: 3,
+            baseDelayMs: 0,
+            sleepImpl: noSleep,
+            fetchImpl: async () => {
+              mismatchCalls += 1;
+              return makeStreamResponse([sampleBuf]);
+            },
+          }),
+        /Tarball SHA-512 mismatch/,
+      );
+      assert.equal(mismatchCalls, 1);
+      assert.equal(fs.existsSync(badDest), false);
+
+      // Retry exhaustion on persistent HTTP 429 fails after maxAttempts.
+      let throttleCalls = 0;
+      await assert.rejects(
+        () =>
+          acquireBaselineTarball({
+            baseline: customBaseline,
+            maxAttempts: 2,
+            baseDelayMs: 0,
+            sleepImpl: noSleep,
+            fetchImpl: async () => {
+              throttleCalls += 1;
+              return makeStreamResponse([], 429);
+            },
+          }),
+        /HTTP 429/,
+      );
+      assert.equal(throttleCalls, 2);
+
+      // Local --baseline-tarball path verifies integrity and succeeds offline.
+      const localOk = await acquireBaselineTarball({
+        baselineTarballPath: sampleTarPath,
+        baseline: customBaseline,
+      });
+      assert.equal(localOk.version, '0.1.0');
+
+      // Local --baseline-tarball with wrong integrity fails immediately with ZERO network fallback.
+      let networkFallbackCalled = false;
+      const otherCanonicalIntegrity = `sha512-${Buffer.alloc(64, 0x22).toString('base64')}`;
+      await assert.rejects(
+        () =>
+          acquireBaselineTarball({
+            baselineTarballPath: sampleTarPath,
+            baseline: { ...customBaseline, integrity: otherCanonicalIntegrity },
+            fetchImpl: async () => {
+              networkFallbackCalled = true;
+              throw new Error('should never fetch');
+            },
+          }),
+        /Tarball SHA-512 mismatch/,
+      );
+      assert.equal(networkFallbackCalled, false);
+
+      // Misleading tiny Content-Length header on oversized stream still rejected immediately.
+      let misleadingHeaderCalls = 0;
+      await assert.rejects(
+        () =>
+          acquireBaselineTarball({
+            baseline: customBaseline,
+            maxAttempts: 3,
+            baseDelayMs: 0,
+            maxCompressedBytes: 64,
+            sleepImpl: noSleep,
+            fetchImpl: async () => {
+              misleadingHeaderCalls += 1;
+              return {
+                ...makeStreamResponse([Buffer.alloc(40, 3), Buffer.alloc(40, 4)]),
+                headers: new Headers({ 'content-length': '10' }),
+              };
+            },
+          }),
+        /exceeded maximum allowed size/,
+      );
+      assert.equal(misleadingHeaderCalls, 1);
+
+      // Actual AbortSignal timeout activation and mid-stream interruption both retry and recover cleanly.
+      let timeoutAttempts = 0;
+      const recoveredTimeout = await acquireBaselineTarball({
+        baseline: customBaseline,
+        maxAttempts: 3,
+        baseDelayMs: 0,
+        timeoutMs: 25,
+        sleepImpl: noSleep,
+        fetchImpl: async (_url, init) => {
+          timeoutAttempts += 1;
+          if (timeoutAttempts === 1) {
+            return new Promise((_resolve, reject) => {
+              init.signal.addEventListener('abort', () => reject(init.signal.reason));
+            });
+          }
+          if (timeoutAttempts === 2) {
+            return {
+              ok: true,
+              status: 200,
+              body: {
+                getReader() {
+                  let step = 0;
+                  return {
+                    async read() {
+                      if (step === 0) {
+                        step += 1;
+                        return { done: false, value: sampleBuf.subarray(0, 32) };
+                      }
+                      throw new Error('stream reset mid-transfer');
+                    },
+                    async cancel() {},
+                    releaseLock() {},
+                  };
+                },
+              },
+            };
+          }
+          return makeStreamResponse([sampleBuf]);
+        },
+      });
+      assert.equal(timeoutAttempts, 3);
+      assert.equal(recoveredTimeout.version, '0.1.0');
+
+      // Correctly hashed archives with wrong package name, version, plugin version, lifecycle script, or malformed tar fail closed.
+      const rejectCases = [
+        {
+          label: 'wrong-name',
+          entries: [
+            buildUstarEntry({
+              name: 'package/package.json',
+              content: Buffer.from(JSON.stringify({ name: '@other/pkg', version: '0.1.0' })),
+            }),
+            buildUstarEntry({
+              name: 'package/hosts/antigravity/plugins/parley/plugin.json',
+              content: Buffer.from(JSON.stringify({ version: '0.1.0' })),
+            }),
+          ],
+          pattern: /package name/,
+        },
+        {
+          label: 'wrong-pkg-version',
+          entries: [
+            buildUstarEntry({
+              name: 'package/package.json',
+              content: Buffer.from(JSON.stringify({ name: '@brunotnasc/parley', version: '0.2.0' })),
+            }),
+            buildUstarEntry({
+              name: 'package/hosts/antigravity/plugins/parley/plugin.json',
+              content: Buffer.from(JSON.stringify({ version: '0.1.0' })),
+            }),
+          ],
+          pattern: /package version/,
+        },
+        {
+          label: 'wrong-plugin-version',
+          entries: [
+            buildUstarEntry({
+              name: 'package/package.json',
+              content: Buffer.from(JSON.stringify({ name: '@brunotnasc/parley', version: '0.1.0' })),
+            }),
+            buildUstarEntry({
+              name: 'package/hosts/antigravity/plugins/parley/plugin.json',
+              content: Buffer.from(JSON.stringify({ version: '0.2.0' })),
+            }),
+          ],
+          pattern: /plugin version/,
+        },
+        {
+          label: 'forbidden-postinstall',
+          entries: [
+            buildUstarEntry({
+              name: 'package/package.json',
+              content: Buffer.from(
+                JSON.stringify({
+                  name: '@brunotnasc/parley',
+                  version: '0.1.0',
+                  scripts: { postinstall: 'echo pwn' },
+                }),
+              ),
+            }),
+            buildUstarEntry({
+              name: 'package/hosts/antigravity/plugins/parley/plugin.json',
+              content: Buffer.from(JSON.stringify({ version: '0.1.0' })),
+            }),
+          ],
+          pattern: /must not declare "postinstall"/,
+        },
+        {
+          label: 'malformed-symlink-tar',
+          entries: [buildUstarEntry({ name: 'package/link', typeflag: '2' })],
+          pattern: /Unsupported tar entry typeflag/,
+        },
+      ];
+      for (const tc of rejectCases) {
+        const tarPath = path.join(tmpDir, `${tc.label}.tgz`);
+        writeGzipTarball(tarPath, tc.entries);
+        const matchingIntegrity = computeTarballIntegrity(tarPath);
+        await assert.rejects(
+          () =>
+            acquireBaselineTarball({
+              baselineTarballPath: tarPath,
+              baseline: { ...customBaseline, integrity: matchingIntegrity },
+            }),
+          tc.pattern,
+          `Expected ${tc.label} to fail`,
+        );
+      }
+
+      // Fixture Git initialization must NOT touch an inherited caller repository (GIT_DIR / GIT_WORK_TREE).
+      const callerRepo = path.join(tmpDir, 'caller-repo');
+      const callerHome = path.join(tmpDir, 'caller-home');
+      fs.mkdirSync(callerRepo, { recursive: true });
+      fs.writeFileSync(path.join(callerRepo, 'CALLER.txt'), 'original caller file\n', 'utf8');
+      runGit(callerRepo, ['init', '-b', 'master']);
+      runGit(callerRepo, ['config', 'user.name', 'Caller Original']);
+      runGit(callerRepo, ['config', 'user.email', 'caller@example.com']);
+      runGit(callerRepo, ['config', 'commit.gpgsign', 'false']);
+      runGit(callerRepo, ['add', 'CALLER.txt']);
+      runGit(callerRepo, ['commit', '-m', 'Caller initial commit']);
+      const callerHeadBefore = runGit(callerRepo, ['rev-parse', 'HEAD']);
+      const callerNameBefore = runGit(callerRepo, ['config', '--local', 'user.name']);
+      const callerStatusBefore = runGit(callerRepo, ['status', '--porcelain']);
+
+      const fixtureRepo = path.join(tmpDir, 'isolated-fixture-repo');
+      const pollutedEnv = {
+        ...buildIsolatedFixtureGitEnv(process.env, callerHome),
+        GIT_DIR: path.join(callerRepo, '.git'),
+        GIT_WORK_TREE: callerRepo,
+        GIT_INDEX_FILE: path.join(callerRepo, '.git', 'index'),
+      };
+      initIsolatedFixtureRepo(fixtureRepo, { env: pollutedEnv, fakeHome: path.join(tmpDir, 'fixture-home') });
+
+      assert.equal(runGit(callerRepo, ['rev-parse', 'HEAD']), callerHeadBefore);
+      assert.equal(runGit(callerRepo, ['config', '--local', 'user.name']), callerNameBefore);
+      assert.equal(runGit(callerRepo, ['status', '--porcelain']), callerStatusBefore);
+      assert.equal(fs.existsSync(path.join(fixtureRepo, '.git')), true);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

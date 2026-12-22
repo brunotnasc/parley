@@ -10,6 +10,7 @@ import { runCli } from '../bin/parley.mjs';
 import { JobManager } from '../src/mcp/jobs.mjs';
 import { MCP_META_KEYS } from '../src/mcp/protocol.mjs';
 import { createParleyServer, createParleyTools, parseJobToolText } from '../src/mcp/server.mjs';
+import { assertProviderAdapter } from '../src/providers/base.mjs';
 import { createCodexProvider } from '../src/providers/codex.mjs';
 import { ProviderRegistry } from '../src/providers/registry.mjs';
 import { DEFAULT_CONFIG } from '../src/utils/config.mjs';
@@ -588,6 +589,1051 @@ describe('Parley public compatibility contracts', () => {
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Synthetic multi-provider session, isolation, and capability contracts', () => {
+  function createMultiProviderHarness() {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-multi-provider-contract-'));
+    const capturedInvocations = [];
+    const counters = {
+      spawn: 0,
+      gitCheck: 0,
+      wtCreate: 0,
+      wtValidate: 0,
+      wtRollback: 0,
+      builder: 0,
+    };
+    const activeProcs = [];
+    let throwInCaseFoldingNorm = true;
+    let wtSeq = 1;
+    let nextSpawnMode = 'hold';
+    let holdNextGitCheck = false;
+    let onGitCheckBarrier = null;
+    let releaseGitCheck = null;
+    let holdNextWtValidate = false;
+    let onWtValidateBarrier = null;
+    let releaseWtValidate = null;
+    let holdNextWtCreate = false;
+    let onWtCreateBarrier = null;
+    let releaseWtCreate = null;
+
+    const makeStreamingProvider = (id, { normalizeSessionId, capabilities } = {}) => {
+      const caps = {
+        ask: true,
+        resume: true,
+        review: true,
+        worktreeEdit: true,
+        worktreeResume: true,
+        ...(capabilities ?? {}),
+      };
+      const adapter = {
+        id,
+        displayName: `Synthetic ${id}`,
+        defaultVendor: `vendor-${id}`,
+        capabilities: caps,
+        async detect() {
+          return {
+            available: true,
+            version: `${id} 1.0.0`,
+            resolvedCommand: id,
+            authStatus: 'authenticated',
+            authDetail: 'Authenticated.',
+            authHint: null,
+            error: null,
+          };
+        },
+        parseOutput(stdout, stderr, exitCode) {
+          if (stdout === '__PARSE_THROW__') {
+            throw new Error('simulated parser failure');
+          }
+          const data = JSON.parse(stdout);
+          return {
+            ok: exitCode === 0,
+            sessionId: data.sessionId,
+            response: data.response,
+            warnings: [],
+            error: exitCode === 0 ? null : stderr || 'failed',
+            stats: { turnCompleted: exitCode === 0 },
+          };
+        },
+        extractEventSummary(line) {
+          const parsed = JSON.parse(line);
+          if (parsed.type === 'session') {
+            return { sessionId: parsed.sessionId, eventType: 'session', isTerminal: false };
+          }
+          return { eventType: parsed.type ?? 'unknown', isTerminal: false };
+        },
+      };
+      if (normalizeSessionId !== undefined) {
+        adapter.normalizeSessionId = normalizeSessionId;
+      }
+      if (caps.ask) {
+        adapter.buildAskInvocation = (opts) => {
+          counters.builder += 1;
+          capturedInvocations.push({ provider: id, op: 'ask', opts });
+          return { command: id, args: ['ask'], cwd: opts.cwd, stdinText: opts.prompt, mode: 'read-only' };
+        };
+      }
+      if (caps.resume) {
+        adapter.buildResumeInvocation = (opts) => {
+          counters.builder += 1;
+          capturedInvocations.push({ provider: id, op: 'resume', opts });
+          return {
+            command: id,
+            args: ['resume', opts.sessionId],
+            cwd: opts.cwd,
+            stdinText: opts.prompt,
+            mode: 'read-only',
+          };
+        };
+      }
+      if (caps.review) {
+        adapter.buildReviewInvocation = (opts) => {
+          counters.builder += 1;
+          capturedInvocations.push({ provider: id, op: 'review', opts });
+          return {
+            command: id,
+            args: ['review'],
+            cwd: opts.cwd,
+            stdinText: opts.instructions ?? null,
+            mode: 'read-only',
+          };
+        };
+      }
+      if (caps.worktreeEdit) {
+        adapter.buildWorktreeEditInvocation = (opts) => {
+          counters.builder += 1;
+          capturedInvocations.push({ provider: id, op: 'edit', opts });
+          return {
+            command: id,
+            args: ['edit'],
+            cwd: opts.cwd,
+            stdinText: opts.prompt,
+            mode: 'workspace-write',
+          };
+        };
+      }
+      if (caps.worktreeResume) {
+        adapter.buildWorktreeResumeInvocation = (opts) => {
+          counters.builder += 1;
+          capturedInvocations.push({ provider: id, op: 'edit-resume', opts });
+          return {
+            command: id,
+            args: ['edit-resume', opts.sessionId],
+            cwd: opts.cwd,
+            stdinText: opts.prompt,
+            mode: 'workspace-write',
+          };
+        };
+      }
+      return adapter;
+    };
+
+    const codexAdapter = createCodexProvider();
+    const registry = new ProviderRegistry({ defaultProvider: 'alpha' });
+    registry.register(makeStreamingProvider('alpha'));
+    registry.register(makeStreamingProvider('beta'));
+    registry.register(makeStreamingProvider('a:b'));
+    registry.register(makeStreamingProvider('a'));
+    registry.register(codexAdapter);
+    registry.register(
+      makeStreamingProvider('norm-throw', {
+        normalizeSessionId: () => {
+          throw new Error('normalizer boom');
+        },
+      }),
+    );
+    registry.register(
+      makeStreamingProvider('norm-flaky-fold', {
+        normalizeSessionId: (sid) => {
+          if (throwInCaseFoldingNorm) {
+            throw new Error('transient normalizer boom');
+          }
+          return sid.trim().toLowerCase();
+        },
+      }),
+    );
+    registry.register(
+      makeStreamingProvider('norm-empty', {
+        normalizeSessionId: () => '   ',
+      }),
+    );
+    registry.register(
+      makeStreamingProvider('norm-nonstring', {
+        normalizeSessionId: () => 42,
+      }),
+    );
+    registry.register(
+      makeStreamingProvider('no-ops', {
+        capabilities: {
+          ask: false,
+          resume: false,
+          review: false,
+          worktreeEdit: false,
+          worktreeResume: false,
+        },
+      }),
+    );
+    registry.register(
+      makeStreamingProvider('wt-edit-only', {
+        capabilities: {
+          ask: true,
+          resume: true,
+          review: false,
+          worktreeEdit: true,
+          worktreeResume: false,
+        },
+      }),
+    );
+    registry.register(
+      makeStreamingProvider('wt-resume-only', {
+        capabilities: {
+          ask: true,
+          resume: true,
+          review: false,
+          worktreeEdit: false,
+          worktreeResume: true,
+        },
+      }),
+    );
+
+    const sharedWorktreePath = path.resolve(path.join(tmpDir, 'wt_000000000001'));
+    const spawnedArgs = [];
+    const client = createInProcessClient({
+      config: { ...DEFAULT_CONFIG, defaultProvider: 'alpha' },
+      registry,
+      depth: 0,
+      checkGitRepo: async () => {
+        counters.gitCheck += 1;
+        if (holdNextGitCheck) {
+          holdNextGitCheck = false;
+          await new Promise((resolve) => {
+            releaseGitCheck = resolve;
+            onGitCheckBarrier?.();
+          });
+        }
+        return true;
+      },
+      worktreeOps: {
+        createManagedWorktree: async () => {
+          counters.wtCreate += 1;
+          wtSeq += 1;
+          const wtPath = path.resolve(path.join(tmpDir, `wt_${String(wtSeq).padStart(12, '0')}`));
+          if (holdNextWtCreate) {
+            holdNextWtCreate = false;
+            await new Promise((resolve) => {
+              releaseWtCreate = resolve;
+              onWtCreateBarrier?.();
+            });
+          }
+          return {
+            worktreePath: wtPath,
+            baseCommit: 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+            warnings: [],
+            removePreSpawnWorktree: async () => {
+              counters.wtRollback += 1;
+              return { removed: true, warning: null };
+            },
+          };
+        },
+        assertValidManagedWorktree: async ({ worktreePath }) => {
+          counters.wtValidate += 1;
+          if (holdNextWtValidate) {
+            holdNextWtValidate = false;
+            await new Promise((resolve) => {
+              releaseWtValidate = resolve;
+              onWtValidateBarrier?.();
+            });
+          }
+          return {
+            worktreePath: path.resolve(worktreePath),
+            headCommit: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          };
+        },
+      },
+      spawnFn: ({ command, args, onStdoutLine }) => {
+        counters.spawn += 1;
+        spawnedArgs.push({ command, args });
+        const mode = nextSpawnMode;
+        nextSpawnMode = 'hold';
+        if (mode === 'spawn-error') {
+          return {
+            child: null,
+            resolved: null,
+            cancel: () => {},
+            promise: Promise.resolve({
+              exitCode: null,
+              signal: null,
+              cancelled: false,
+              spawnFailed: true,
+              error: new Error('ENOENT synthetic spawn'),
+              stdout: '',
+              stderr: '',
+            }),
+          };
+        }
+        if (mode === 'parse-throw') {
+          return {
+            child: null,
+            resolved: null,
+            cancel: () => {},
+            promise: Promise.resolve({
+              exitCode: 0,
+              signal: null,
+              cancelled: false,
+              stdout: '__PARSE_THROW__',
+              stderr: '',
+            }),
+          };
+        }
+        let resolveProc;
+        let settled = false;
+        const promise = new Promise((resolve) => {
+          resolveProc = resolve;
+        });
+        const ctrl = {
+          command,
+          args,
+          emitSession(sid) {
+            if (command === 'codex') {
+              onStdoutLine?.(JSON.stringify({ type: 'thread.started', thread_id: sid }));
+            } else {
+              onStdoutLine?.(JSON.stringify({ type: 'session', sessionId: sid }));
+            }
+          },
+          finish(sid, text = 'ok') {
+            if (settled) return;
+            settled = true;
+            if (command === 'codex') {
+              onStdoutLine?.(JSON.stringify({ type: 'thread.started', thread_id: sid }));
+              onStdoutLine?.(
+                JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text } }),
+              );
+              onStdoutLine?.(JSON.stringify({ type: 'turn.completed' }));
+              resolveProc({ exitCode: 0, signal: null, cancelled: false, stdout: '', stderr: '' });
+            } else {
+              resolveProc({
+                exitCode: 0,
+                signal: null,
+                cancelled: false,
+                stdout: JSON.stringify({ sessionId: sid, response: text }),
+                stderr: '',
+              });
+            }
+          },
+        };
+        activeProcs.push(ctrl);
+        return {
+          child: null,
+          resolved: null,
+          cancel: () => {
+            if (settled) return;
+            settled = true;
+            resolveProc({ exitCode: null, signal: 'SIGTERM', cancelled: true, stdout: '', stderr: '' });
+          },
+          promise,
+        };
+      },
+    });
+
+    return {
+      tmpDir,
+      sharedWorktreePath,
+      client,
+      counters,
+      activeProcs,
+      capturedInvocations,
+      spawnedArgs,
+      makeStreamingProvider,
+      setNextSpawnMode(mode) {
+        nextSpawnMode = mode;
+      },
+      setThrowInCaseFoldingNorm(val) {
+        throwInCaseFoldingNorm = val;
+      },
+      armGitCheckBarrier() {
+        holdNextGitCheck = true;
+        const entered = new Promise((resolve) => {
+          onGitCheckBarrier = resolve;
+        });
+        return {
+          entered,
+          release: () => releaseGitCheck?.(),
+        };
+      },
+      armWtValidateBarrier() {
+        holdNextWtValidate = true;
+        const entered = new Promise((resolve) => {
+          onWtValidateBarrier = resolve;
+        });
+        return {
+          entered,
+          release: () => releaseWtValidate?.(),
+        };
+      },
+      armWtCreateBarrier() {
+        holdNextWtCreate = true;
+        const entered = new Promise((resolve) => {
+          onWtCreateBarrier = resolve;
+        });
+        return {
+          entered,
+          release: () => releaseWtCreate?.(),
+        };
+      },
+      async init() {
+        await client.request('initialize', {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'multi-provider-contract', version: '0.1.0' },
+        });
+        client.notify('notifications/initialized', {});
+      },
+      cleanup() {
+        client.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      },
+    };
+  }
+
+  it('rejects unsupported capabilities and invalid normalizers before spawn, git check, worktree allocation, or builder calls', async () => {
+    const h = createMultiProviderHarness();
+    try {
+      assert.throws(
+        () =>
+          assertProviderAdapter(
+            h.makeStreamingProvider('bad-norm-type', { normalizeSessionId: 'not-a-fn' }),
+          ),
+        /`normalizeSessionId` must be a function/,
+      );
+      await h.init();
+
+      const unsupportedCalls = [
+        { name: 'parley_ask', arguments: { provider: 'no-ops', cwd: h.tmpDir, prompt: 'Hi' } },
+        { name: 'parley_resume', arguments: { provider: 'no-ops', cwd: h.tmpDir, sessionId: 's1', prompt: 'Hi' } },
+        { name: 'parley_review', arguments: { provider: 'no-ops', cwd: h.tmpDir } },
+        { name: 'parley_edit_worktree', arguments: { provider: 'no-ops', cwd: h.tmpDir, prompt: 'Edit' } },
+        {
+          name: 'parley_edit_worktree',
+          arguments: { provider: 'wt-resume-only', cwd: h.tmpDir, prompt: 'Form 1 unsupported' },
+        },
+        {
+          name: 'parley_edit_worktree',
+          arguments: {
+            provider: 'wt-edit-only',
+            cwd: h.tmpDir,
+            sessionId: 's1',
+            worktreePath: h.sharedWorktreePath,
+            prompt: 'Form 2 unsupported',
+          },
+        },
+        {
+          name: 'parley_edit_worktree',
+          arguments: {
+            provider: 'wt-edit-only',
+            cwd: h.tmpDir,
+            sessionId: 's1',
+            freshWorktree: true,
+            prompt: 'Form 3 unsupported',
+          },
+        },
+      ];
+      for (const call of unsupportedCalls) {
+        const res = await h.client.request('tools/call', call);
+        assert.equal(res.result.isError, true, `Expected ${call.name} (${call.arguments.provider}) to fail`);
+        assert.match(res.result.content[0].text, /does not support/);
+      }
+
+      for (const badProvider of ['norm-throw', 'norm-empty', 'norm-nonstring']) {
+        const res = await h.client.request('tools/call', {
+          name: 'parley_resume',
+          arguments: { provider: badProvider, cwd: h.tmpDir, sessionId: 'Sess-1', prompt: 'hi' },
+        });
+        assert.equal(res.result.isError, true, `Expected ${badProvider} to fail closed`);
+      }
+
+      assert.equal(h.counters.spawn, 0);
+      assert.equal(h.counters.gitCheck, 0);
+      assert.equal(h.counters.wtCreate, 0);
+      assert.equal(h.counters.wtValidate, 0);
+      assert.equal(h.counters.builder, 0);
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('enforces case-sensitive defaults, cross-provider isolation, delimiter safety, and Codex UUID case-folding with original casing preserved in CLI args', async () => {
+    const h = createMultiProviderHarness();
+    try {
+      await h.init();
+
+      // Case-sensitive provider: Sess-Case and sess-case run concurrently; duplicate Sess-Case blocked.
+      const rUpper = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_resume',
+            arguments: { provider: 'alpha', cwd: h.tmpDir, sessionId: 'Sess-Case', prompt: 'Upper', async: true },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(rUpper.status, 'running');
+      assert.equal(h.capturedInvocations.at(-1).opts.sessionId, 'Sess-Case');
+
+      const rLower = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_resume',
+            arguments: { provider: 'alpha', cwd: h.tmpDir, sessionId: 'sess-case', prompt: 'Lower', async: true },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(rLower.status, 'running');
+      assert.equal(h.capturedInvocations.at(-1).opts.sessionId, 'sess-case');
+
+      const rOverlap = await h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: { provider: 'alpha', cwd: h.tmpDir, sessionId: 'Sess-Case', prompt: 'Overlap' },
+      });
+      assert.equal(rOverlap.result.isError, true);
+      assert.match(rOverlap.result.content[0].text, /already has an active turn/);
+
+      // Identical sessionId on a different provider runs concurrently.
+      const rBeta = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_resume',
+            arguments: { provider: 'beta', cwd: h.tmpDir, sessionId: 'Sess-Case', prompt: 'Beta', async: true },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(rBeta.status, 'running');
+
+      // Delimiter-containing IDs (`a:b` + `c` vs `a` + `b:c`) never collide.
+      const delim1 = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_resume',
+            arguments: { provider: 'a:b', cwd: h.tmpDir, sessionId: 'c', prompt: 'D1', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const delim2 = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_resume',
+            arguments: { provider: 'a', cwd: h.tmpDir, sessionId: 'b:c', prompt: 'D2', async: true },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(delim1.status, 'running');
+      assert.equal(delim2.status, 'running');
+
+      for (const proc of h.activeProcs.splice(0)) {
+        proc.finish('done-id', 'ok');
+      }
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: {
+          jobIds: [rUpper.jobId, rLower.jobId, rBeta.jobId, delim1.jobId, delim2.jobId],
+          waitMs: 500,
+        },
+      });
+
+      // Codex adapter: uppercase emitted synthetic UUID blocks lowercase resume, Form 2, and Form 3 before worktree ops.
+      const upperUuid = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE';
+      const lowerUuid = upperUuid.toLowerCase();
+      const codexAsk = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'codex', cwd: h.tmpDir, prompt: 'Codex ask', async: true },
+          })
+        ).result.content[0].text,
+      );
+      h.activeProcs.at(-1).emitSession(upperUuid);
+
+      const codexRoOverlap = await h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: { provider: 'codex', cwd: h.tmpDir, sessionId: lowerUuid, prompt: 'RO overlap' },
+      });
+      assert.equal(codexRoOverlap.result.isError, true);
+      assert.match(codexRoOverlap.result.content[0].text, /already has an active turn/);
+
+      const codexForm2Overlap = await h.client.request('tools/call', {
+        name: 'parley_edit_worktree',
+        arguments: {
+          provider: 'codex',
+          cwd: h.tmpDir,
+          sessionId: lowerUuid,
+          worktreePath: h.sharedWorktreePath,
+          prompt: 'Form 2 overlap',
+        },
+      });
+      assert.equal(codexForm2Overlap.result.isError, true);
+      assert.match(codexForm2Overlap.result.content[0].text, /already has an active turn/);
+
+      const codexForm3Overlap = await h.client.request('tools/call', {
+        name: 'parley_edit_worktree',
+        arguments: {
+          provider: 'codex',
+          cwd: h.tmpDir,
+          sessionId: lowerUuid,
+          freshWorktree: true,
+          prompt: 'Form 3 overlap',
+        },
+      });
+      assert.equal(codexForm3Overlap.result.isError, true);
+      assert.match(codexForm3Overlap.result.content[0].text, /already has an active turn/);
+      assert.equal(h.counters.wtCreate, 0);
+      assert.equal(h.counters.wtValidate, 0);
+
+      h.activeProcs.pop().finish(upperUuid, 'codex-done');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobId: codexAsk.jobId, waitMs: 500 },
+      });
+
+      // Verify original uppercase UUID reaches Codex CLI args unchanged while still blocking lowercase overlap.
+      const codexUpperResume = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_resume',
+            arguments: { provider: 'codex', cwd: h.tmpDir, sessionId: upperUuid, prompt: 'Upper resume', async: true },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(codexUpperResume.status, 'running');
+      assert.ok(h.spawnedArgs.at(-1).args.includes(upperUuid), 'Original uppercase UUID must reach Codex CLI args');
+      const blockedLower = await h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: { provider: 'codex', cwd: h.tmpDir, sessionId: lowerUuid, prompt: 'Lower blocked' },
+      });
+      assert.equal(blockedLower.result.isError, true);
+      assert.match(blockedLower.result.content[0].text, /already has an active turn/);
+      h.activeProcs.pop().finish(upperUuid, 'done');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobId: codexUpperResume.jobId, waitMs: 500 },
+      });
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('preserves multi-owner emitted reservations across both completion orders and fails closed on throwing normalizer recovery', async () => {
+    const h = createMultiProviderHarness();
+    try {
+      await h.init();
+
+      // Order 1: Job A emits Session-A, Job B emits Session-A, Job A completes FIRST -> Session-A MUST stay locked while Job B runs!
+      const jobA = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'alpha', cwd: h.tmpDir, prompt: 'Job A', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const procA = h.activeProcs.pop();
+      procA.emitSession('Session-Shared');
+
+      const jobB = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'alpha', cwd: h.tmpDir, prompt: 'Job B', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const procB = h.activeProcs.pop();
+      procB.emitSession('Session-Shared');
+
+      procA.finish('Session-Shared', 'A-done');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobId: jobA.jobId, waitMs: 500 },
+      });
+
+      const blockedWhileBRuns = await h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: { provider: 'alpha', cwd: h.tmpDir, sessionId: 'Session-Shared', prompt: 'Blocked C' },
+      });
+      assert.equal(blockedWhileBRuns.result.isError, true);
+      assert.match(blockedWhileBRuns.result.content[0].text, /already has an active turn/);
+
+      procB.finish('Session-Shared', 'B-done');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobId: jobB.jobId, waitMs: 500 },
+      });
+
+      // Order 2: Job D emits, Job E emits, Job E completes FIRST -> Session MUST stay locked while Job D runs!
+      const jobD = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'alpha', cwd: h.tmpDir, prompt: 'Job D', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const procD = h.activeProcs.pop();
+      procD.emitSession('Session-Shared');
+
+      const jobE = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'alpha', cwd: h.tmpDir, prompt: 'Job E', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const procE = h.activeProcs.pop();
+      procE.emitSession('Session-Shared');
+
+      procE.finish('Session-Shared', 'E-done');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobId: jobE.jobId, waitMs: 500 },
+      });
+
+      const blockedWhileDRuns = await h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: { provider: 'alpha', cwd: h.tmpDir, sessionId: 'Session-Shared', prompt: 'Blocked F' },
+      });
+      assert.equal(blockedWhileDRuns.result.isError, true);
+      assert.match(blockedWhileDRuns.result.content[0].text, /already has an active turn/);
+
+      procD.finish('Session-Shared', 'D-done');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobId: jobD.jobId, waitMs: 500 },
+      });
+
+      // Non-identity normalizer failure & recovery (I2):
+      // Normalizer throws when emitting `Session-Fold`, then recovers to lowercase (`session-fold`).
+      // Concurrent resume on `Session-Fold` MUST stay blocked until the emitting turn completes!
+      h.setThrowInCaseFoldingNorm(true);
+      const foldJob = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'norm-flaky-fold', cwd: h.tmpDir, prompt: 'Fold emit', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const foldProc = h.activeProcs.pop();
+      foldProc.emitSession('Session-Fold');
+
+      h.setThrowInCaseFoldingNorm(false);
+      const blockedFoldResume = await h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: {
+          provider: 'norm-flaky-fold',
+          cwd: h.tmpDir,
+          sessionId: 'Session-Fold',
+          prompt: 'Should fail closed while unresolved turn active',
+        },
+      });
+      assert.equal(blockedFoldResume.result.isError, true);
+      assert.match(blockedFoldResume.result.content[0].text, /unresolved session ID/);
+
+      foldProc.finish('Session-Fold', 'fold-done');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobId: foldJob.jobId, waitMs: 500 },
+      });
+
+      // Once the unresolved turn finishes, resuming succeeds cleanly.
+      const allowedFoldResume = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_resume',
+            arguments: {
+              provider: 'norm-flaky-fold',
+              cwd: h.tmpDir,
+              sessionId: 'Session-Fold',
+              prompt: 'Allowed after release',
+              async: true,
+            },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(allowedFoldResume.status, 'running');
+      h.activeProcs.pop().finish('Session-Fold', 'done');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobId: allowedFoldResume.jobId, waitMs: 500 },
+      });
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('enforces cross-provider worktree mutual exclusion and releases locks after cancellation, spawn failure, and parser failure', async () => {
+    const h = createMultiProviderHarness();
+    try {
+      await h.init();
+
+      // Same worktree across different providers remains mutually exclusive.
+      const alphaWt = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_edit_worktree',
+            arguments: {
+              provider: 'alpha',
+              cwd: h.tmpDir,
+              sessionId: 'wt-sess-alpha',
+              worktreePath: h.sharedWorktreePath,
+              prompt: 'Alpha edit',
+              async: true,
+            },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(alphaWt.status, 'running');
+
+      const betaSameWt = await h.client.request('tools/call', {
+        name: 'parley_edit_worktree',
+        arguments: {
+          provider: 'beta',
+          cwd: h.tmpDir,
+          sessionId: 'wt-sess-beta',
+          worktreePath: h.sharedWorktreePath,
+          prompt: 'Beta same wt',
+        },
+      });
+      assert.equal(betaSameWt.result.isError, true);
+      assert.match(betaSameWt.result.content[0].text, /already has an active edit turn/);
+
+      // Cancel alphaWt and prove BOTH the worktree AND session locks are released for reuse.
+      await h.client.request('tools/call', {
+        name: 'parley_job_cancel',
+        arguments: { jobId: alphaWt.jobId },
+      });
+      h.activeProcs.pop();
+
+      const betaAfterCancel = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_edit_worktree',
+            arguments: {
+              provider: 'beta',
+              cwd: h.tmpDir,
+              sessionId: 'wt-sess-beta',
+              worktreePath: h.sharedWorktreePath,
+              prompt: 'Beta reuse after cancel',
+              async: true,
+            },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(betaAfterCancel.status, 'running');
+      const alphaSessionReuse = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_resume',
+            arguments: {
+              provider: 'alpha',
+              cwd: h.tmpDir,
+              sessionId: 'wt-sess-alpha',
+              prompt: 'Alpha session reuse after cancel',
+              async: true,
+            },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(alphaSessionReuse.status, 'running');
+
+      for (const proc of h.activeProcs.splice(0)) {
+        proc.finish('done', 'ok');
+      }
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobIds: [betaAfterCancel.jobId, alphaSessionReuse.jobId], waitMs: 500 },
+      });
+
+      // Spawn failure and parser failure surface their real errors and release session reservations.
+      h.setNextSpawnMode('spawn-error');
+      const spawnFail = await h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: { provider: 'alpha', cwd: h.tmpDir, sessionId: 'sess-recover', prompt: 'Fail spawn' },
+      });
+      assert.equal(spawnFail.result.isError, true);
+      assert.match(spawnFail.result.content[0].text, /ENOENT synthetic spawn/);
+
+      h.setNextSpawnMode('parse-throw');
+      const parseFail = await h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: { provider: 'alpha', cwd: h.tmpDir, sessionId: 'sess-recover', prompt: 'Fail parse' },
+      });
+      assert.equal(parseFail.result.isError, true);
+      assert.match(parseFail.result.content[0].text, /simulated parser failure/);
+
+      const afterFailures = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_resume',
+            arguments: {
+              provider: 'alpha',
+              cwd: h.tmpDir,
+              sessionId: 'sess-recover',
+              prompt: 'Recover cleanly',
+              async: true,
+            },
+          })
+        ).result.content[0].text,
+      );
+      assert.equal(afterFailures.status, 'running');
+      h.activeProcs.pop().finish('sess-recover', 'recovered');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobId: afterFailures.jobId, waitMs: 500 },
+      });
+    } finally {
+      h.cleanup();
+    }
+  });
+
+  it('revalidates session ownership after async preparation across resume, Form 2, Form 3, and unresolved normalization races', async () => {
+    const h = createMultiProviderHarness();
+    try {
+      await h.init();
+
+      // 1. parley_resume contested mid-checkGitRepo by an already-running ask emitting the same session ID.
+      const ask1 = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'alpha', cwd: h.tmpDir, prompt: 'Ask 1', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const ask1Proc = h.activeProcs.pop();
+      const spawnsBefore = h.counters.spawn;
+
+      const gitBarrier1 = h.armGitCheckBarrier();
+      const resumePending = h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: { provider: 'alpha', cwd: h.tmpDir, sessionId: 'Race-Sess', prompt: 'Mid-prep resume' },
+      });
+      await gitBarrier1.entered;
+      ask1Proc.emitSession('Race-Sess');
+      gitBarrier1.release();
+      const resumeRes = await resumePending;
+      assert.equal(resumeRes.result.isError, true);
+      assert.match(resumeRes.result.content[0].text, /already has an active turn/);
+      assert.equal(h.counters.spawn, spawnsBefore, 'Contested parley_resume must not spawn');
+
+      // 2. parley_edit_worktree Form 2 contested mid-assertValidManagedWorktree (no spawn, no rollback of existing wt).
+      const ask2 = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'alpha', cwd: h.tmpDir, prompt: 'Ask 2', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const ask2Proc = h.activeProcs.pop();
+      const spawnsBeforeForm2 = h.counters.spawn;
+
+      const wtValBarrier = h.armWtValidateBarrier();
+      const form2Pending = h.client.request('tools/call', {
+        name: 'parley_edit_worktree',
+        arguments: {
+          provider: 'alpha',
+          cwd: h.tmpDir,
+          sessionId: 'Race-Form2',
+          worktreePath: h.sharedWorktreePath,
+          prompt: 'Mid-prep Form 2',
+        },
+      });
+      await wtValBarrier.entered;
+      ask2Proc.emitSession('Race-Form2');
+      wtValBarrier.release();
+      const form2Res = await form2Pending;
+      assert.equal(form2Res.result.isError, true);
+      assert.match(form2Res.result.content[0].text, /already has an active turn/);
+      assert.equal(h.counters.spawn, spawnsBeforeForm2, 'Contested Form 2 must not spawn');
+      assert.equal(h.counters.wtRollback, 0, 'Contested Form 2 must preserve existing worktree');
+
+      // 3. parley_edit_worktree Form 3 contested mid-createManagedWorktree (rolls back newly created wt, zero spawn).
+      const ask3 = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'alpha', cwd: h.tmpDir, prompt: 'Ask 3', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const ask3Proc = h.activeProcs.pop();
+      const spawnsBeforeForm3 = h.counters.spawn;
+
+      const wtCreateBarrier = h.armWtCreateBarrier();
+      const form3Pending = h.client.request('tools/call', {
+        name: 'parley_edit_worktree',
+        arguments: {
+          provider: 'alpha',
+          cwd: h.tmpDir,
+          sessionId: 'Race-Form3',
+          freshWorktree: true,
+          prompt: 'Mid-prep Form 3',
+        },
+      });
+      await wtCreateBarrier.entered;
+      ask3Proc.emitSession('Race-Form3');
+      wtCreateBarrier.release();
+      const form3Res = await form3Pending;
+      assert.equal(form3Res.result.isError, true);
+      assert.match(form3Res.result.content[0].text, /already has an active turn/);
+      assert.equal(h.counters.spawn, spawnsBeforeForm3, 'Contested Form 3 must not spawn');
+      assert.equal(h.counters.wtRollback, 1, 'Contested Form 3 must roll back newly created worktree');
+
+      // 4. parley_resume contested mid-checkGitRepo by an emitted session with a throwing normalizer.
+      h.setThrowInCaseFoldingNorm(false);
+      const ask4 = parseJobToolText(
+        (
+          await h.client.request('tools/call', {
+            name: 'parley_ask',
+            arguments: { provider: 'norm-flaky-fold', cwd: h.tmpDir, prompt: 'Ask 4', async: true },
+          })
+        ).result.content[0].text,
+      );
+      const ask4Proc = h.activeProcs.pop();
+      const spawnsBeforeUnresolved = h.counters.spawn;
+
+      const gitBarrier4 = h.armGitCheckBarrier();
+      const unresolvedPending = h.client.request('tools/call', {
+        name: 'parley_resume',
+        arguments: {
+          provider: 'norm-flaky-fold',
+          cwd: h.tmpDir,
+          sessionId: 'Race-Unresolved',
+          prompt: 'Mid-prep unresolved race',
+        },
+      });
+      await gitBarrier4.entered;
+      h.setThrowInCaseFoldingNorm(true);
+      ask4Proc.emitSession('Race-Unresolved');
+      h.setThrowInCaseFoldingNorm(false);
+      gitBarrier4.release();
+      const unresolvedRes = await unresolvedPending;
+      assert.equal(unresolvedRes.result.isError, true);
+      assert.match(unresolvedRes.result.content[0].text, /unresolved session ID/);
+      assert.equal(h.counters.spawn, spawnsBeforeUnresolved, 'Unresolved race must not spawn');
+
+      // Finish all running ask jobs cleanly.
+      ask1Proc.finish('Race-Sess', 'done-1');
+      ask2Proc.finish('Race-Form2', 'done-2');
+      ask3Proc.finish('Race-Form3', 'done-3');
+      ask4Proc.finish('Race-Unresolved', 'done-4');
+      await h.client.request('tools/call', {
+        name: 'parley_job_status',
+        arguments: { jobIds: [ask1.jobId, ask2.jobId, ask3.jobId, ask4.jobId], waitMs: 500 },
+      });
+    } finally {
+      h.cleanup();
     }
   });
 });
