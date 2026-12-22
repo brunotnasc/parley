@@ -6,7 +6,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
-## [0.1.1-rc.1] - 2026-12-22
+## [0.1.1] - 2026-12-22
 
 ### Changed
 - Standardized pre-dispatch intent announcements in the Antigravity `parley` and `council` skills and added compact Council Round 1 seat roster tables ([docs/council-protocol.md](docs/council-protocol.md)).

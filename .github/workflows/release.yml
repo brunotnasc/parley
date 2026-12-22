@@ -294,9 +294,9 @@ jobs:
               "--integrity",
               process.env.TARBALL_SHA512,
               "--attempts",
-              "12",
+              "24",
               "--delay-ms",
-              "5000",
+              "10000",
             ];
             if (process.env.IS_PRERELEASE === "true") {
               args.push("--prerelease");

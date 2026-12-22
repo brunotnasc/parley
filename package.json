@@ -1,6 +1,6 @@
 {
   "name": "@brunotnasc/parley",
-  "version": "0.1.1-rc.1",
+  "version": "0.1.1",
   "description": "Lightweight, provider-agnostic multi-agent MCP bridge and Agent Council toolkit.",
   "type": "module",
   "license": "MIT",

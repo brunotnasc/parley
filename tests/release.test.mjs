@@ -432,7 +432,7 @@ describe('scripts/release.mjs prepare, verify, baseline automation, and tag work
       assert.equal(rc2.baseline.updated, false);
       assert.equal(runGit(fixture.repoDir, ['log', '-1', '--pretty=%s']), 'Release 0.1.1-rc.2');
 
-      // Promote 0.1.1-rc.2 -> 0.1.1 with EMPTY [Unreleased]: rolls up rc.1 + rc.2 and preserves RC history + 0.1.0 baseline.
+      // Promote 0.1.1-rc.2 -> 0.1.1 with EMPTY [Unreleased]: rolls up rc.1 + rc.2 into 0.1.1 and keeps 0.1.0 baseline.
       const stableEmpty = await prepareRelease({
         repoRoot: fixture.repoDir,
         version: '0.1.1',
@@ -472,7 +472,7 @@ describe('scripts/release.mjs prepare, verify, baseline automation, and tag work
       const parsedCl = parseChangelog(fs.readFileSync(clPath, 'utf8'));
       assert.deepEqual(
         parsedCl.sections.map((s) => s.version),
-        ['0.1.1', '0.1.1-rc.2', '0.1.1-rc.1', '0.1.0'],
+        ['0.1.1', '0.1.0'],
       );
       assert.equal(parsedCl.unreleasedBody, '');
     } finally {
