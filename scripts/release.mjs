@@ -985,10 +985,17 @@ async function fetchPackument({
   packageName,
   registryUrl = DEFAULT_REGISTRY_URL,
   timeoutMs = DEFAULT_REGISTRY_TIMEOUT_MS,
+  bypassCache = true,
   fetchImpl = fetch,
 }) {
   const base = registryUrl.replace(/\/+$/, '');
-  const url = `${base}/${encodeURIComponent(packageName)}`;
+  const parsedUrl = new URL(`${base}/${encodeURIComponent(packageName)}`);
+  // Bypass npm's 300s Cloudflare edge cache (`public, max-age=300` ignores client
+  // `Cache-Control: no-cache`; `?write=true` routes directly to origin as DYNAMIC).
+  if (bypassCache) {
+    parsedUrl.searchParams.set('write', 'true');
+  }
+  const url = parsedUrl.toString();
   const res = await fetchImpl(url, {
     headers: {
       Accept: 'application/json',

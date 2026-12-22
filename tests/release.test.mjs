@@ -877,19 +877,28 @@ describe('Registry pre-publish and post-publish verification helpers', () => {
       /canonical 64-byte sha512/,
     );
 
-    // Fresh prerelease publish captures prePublishLatest.
+    // Fresh prerelease publish captures prePublishLatest and uses ?write=true to bypass CDN cache.
+    const prePublishUrls = [];
     const fresh = await checkRegistryPrePublish({
       version: '0.1.1-rc.1',
       distTag: 'next',
       isPrerelease: true,
       expectedIntegrity: integrityA,
-      fetchImpl: makeFetch({
-        'dist-tags': { latest: '0.1.0' },
-        versions: { '0.1.0': { dist: { integrity: integrityB } } },
-      }),
+      fetchImpl: async (url) => {
+        prePublishUrls.push(url);
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            'dist-tags': { latest: '0.1.0' },
+            versions: { '0.1.0': { dist: { integrity: integrityB } } },
+          }),
+        };
+      },
     });
     assert.equal(fresh.action, 'publish');
     assert.equal(fresh.prePublishLatest, '0.1.0');
+    assert.deepEqual(prePublishUrls, ['https://registry.npmjs.org/%40brunotnasc%2Fparley?write=true']);
 
     // Already published with matching integrity -> safe skip-publish recovery.
     const recovery = await checkRegistryPrePublish({
@@ -1011,6 +1020,7 @@ describe('Registry pre-publish and post-publish verification helpers', () => {
         },
       },
     ];
+    const postPublishUrls = [];
     const ok = await verifyRegistryPublished({
       version: '0.1.1-rc.1',
       distTag: 'next',
@@ -1020,11 +1030,18 @@ describe('Registry pre-publish and post-publish verification helpers', () => {
       maxAttempts: 5,
       delayMs: 0,
       sleepImpl: noSleep,
-      fetchImpl: async () => ({ ok: true, status: 200, json: async () => responses[calls++] }),
+      fetchImpl: async (url) => {
+        postPublishUrls.push(url);
+        return { ok: true, status: 200, json: async () => responses[calls++] };
+      },
     });
     assert.equal(ok.ok, true);
     assert.equal(ok.attempts, 3);
     assert.equal(ok.latest, '0.1.0');
+    assert.equal(postPublishUrls.length, 3);
+    assert.ok(
+      postPublishUrls.every((u) => u === 'https://registry.npmjs.org/%40brunotnasc%2Fparley?write=true'),
+    );
 
     // Immediate fast-fail on integrity mismatch (1 attempt only).
     let mismatchCalls = 0;
