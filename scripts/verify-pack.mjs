@@ -5,14 +5,21 @@
  */
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { getRepoRoot } from '../src/utils/config.mjs';
+import { isMainModule } from '../src/utils/entry.mjs';
 import { resolveCommand } from '../src/utils/exec.mjs';
 
 const REPO_ROOT = getRepoRoot();
 const IS_WIN = process.platform === 'win32';
+const SHA512_SRI_RE = /^sha512-[A-Za-z0-9+/]{86}==$/;
+const DEFAULT_MAX_COMPRESSED_BYTES = 16 * 1024 * 1024;
+const DEFAULT_MAX_DECOMPRESSED_BYTES = 16 * 1024 * 1024;
+const FORBIDDEN_INSTALL_SCRIPTS = Object.freeze(['preinstall', 'install', 'postinstall']);
 
 function resolveNpmInvocation(env = process.env) {
   if (!IS_WIN) {
@@ -191,7 +198,300 @@ function copyRepoForPackAudit(destDir) {
   });
 }
 
-function assertCleanTarballEntries(files, label) {
+export function parseVerifyPackArgs(argv = []) {
+  let tarballPath = null;
+  let expectedIntegrity = null;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--tarball') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        throw new Error('Flag "--tarball" requires a file path.');
+      }
+      tarballPath = next;
+      i += 1;
+    } else if (arg.startsWith('--tarball=')) {
+      const value = arg.slice('--tarball='.length);
+      if (!value) {
+        throw new Error('Flag "--tarball" requires a non-empty file path.');
+      }
+      tarballPath = value;
+    } else if (arg === '--expected-integrity') {
+      const next = argv[i + 1];
+      if (!next || next.startsWith('--')) {
+        throw new Error('Flag "--expected-integrity" requires a sha512-... digest.');
+      }
+      expectedIntegrity = next;
+      i += 1;
+    } else if (arg.startsWith('--expected-integrity=')) {
+      const value = arg.slice('--expected-integrity='.length);
+      if (!value) {
+        throw new Error('Flag "--expected-integrity" requires a non-empty sha512-... digest.');
+      }
+      expectedIntegrity = value;
+    } else {
+      throw new Error(`Unknown verify-pack argument: "${arg}".`);
+    }
+  }
+
+  if (expectedIntegrity !== null && tarballPath === null) {
+    throw new Error('Flag "--expected-integrity" requires "--tarball <path>".');
+  }
+
+  return {
+    tarballPath: tarballPath ? path.resolve(tarballPath) : null,
+    expectedIntegrity,
+  };
+}
+
+export function readBoundedTarballBuffer(
+  filePath,
+  { maxCompressedBytes = DEFAULT_MAX_COMPRESSED_BYTES } = {},
+) {
+  const stat = fs.statSync(filePath);
+  if (!stat.isFile()) {
+    throw new Error(`Tarball path is not a regular file: ${filePath}`);
+  }
+  if (stat.size === 0 || stat.size > maxCompressedBytes) {
+    throw new Error(
+      `Tarball compressed size (${stat.size} bytes) is out of allowed bounds (1..${maxCompressedBytes}).`,
+    );
+  }
+  return fs.readFileSync(filePath);
+}
+
+export function computeTarballIntegrity(
+  filePathOrBuffer,
+  { maxCompressedBytes = DEFAULT_MAX_COMPRESSED_BYTES } = {},
+) {
+  const buf = Buffer.isBuffer(filePathOrBuffer)
+    ? filePathOrBuffer
+    : readBoundedTarballBuffer(filePathOrBuffer, { maxCompressedBytes });
+  const digest = crypto.createHash('sha512').update(buf).digest('base64');
+  return `sha512-${digest}`;
+}
+
+export function verifyTarballIntegrity(
+  filePathOrBuffer,
+  expectedIntegrity,
+  { maxCompressedBytes = DEFAULT_MAX_COMPRESSED_BYTES } = {},
+) {
+  if (typeof expectedIntegrity !== 'string' || !SHA512_SRI_RE.test(expectedIntegrity)) {
+    throw new Error(
+      `Invalid expected integrity format: "${expectedIntegrity}". Expected canonical 64-byte sha512-... SRI.`,
+    );
+  }
+  const b64 = expectedIntegrity.slice('sha512-'.length);
+  const decoded = Buffer.from(b64, 'base64');
+  if (decoded.length !== 64 || decoded.toString('base64') !== b64) {
+    throw new Error(
+      `Invalid expected integrity format: "${expectedIntegrity}". Expected canonical 64-byte sha512-... SRI.`,
+    );
+  }
+  const actual = computeTarballIntegrity(filePathOrBuffer, { maxCompressedBytes });
+  if (actual !== expectedIntegrity) {
+    throw new Error(`Tarball SHA-512 mismatch: expected "${expectedIntegrity}", got "${actual}".`);
+  }
+  return actual;
+}
+
+export function assertSafePackageManifest(pkg, label) {
+  const scripts = pkg?.scripts ?? {};
+  for (const hook of FORBIDDEN_INSTALL_SCRIPTS) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(scripts, hook),
+      false,
+      `[${label}] package.json must not declare "${hook}" lifecycle script`,
+    );
+  }
+  for (const depField of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
+    const deps = pkg?.[depField];
+    if (deps !== undefined && deps !== null) {
+      assert.equal(
+        Object.keys(deps).length,
+        0,
+        `[${label}] package.json must preserve zero runtime dependencies (${depField} must be empty)`,
+      );
+    }
+  }
+}
+
+function readTarString(buf, start, end) {
+  let stop = start;
+  while (stop < end && buf[stop] !== 0) {
+    stop += 1;
+  }
+  return buf.subarray(start, stop).toString('utf8');
+}
+
+function parseTarOctal(buf, start, end, fieldName) {
+  const raw = readTarString(buf, start, end).trim();
+  if (!raw) {
+    throw new Error(`Tarball header missing octal field "${fieldName}".`);
+  }
+  if (!/^[0-7]+$/.test(raw)) {
+    throw new Error(`Tarball header has invalid octal field "${fieldName}": "${raw}".`);
+  }
+  return Number.parseInt(raw, 8);
+}
+
+function isAllZeroBlock(block) {
+  for (let i = 0; i < block.length; i += 1) {
+    if (block[i] !== 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Strictly parses an in-memory gzipped POSIX ustar npm tarball with bounded decompression
+ * and explicit rejection of malformed headers, truncation, links, unsupported extensions,
+ * traversal, duplicate paths, and file/directory collisions.
+ */
+export function parseTarballBuffer(
+  compressed,
+  { maxDecompressedBytes = DEFAULT_MAX_DECOMPRESSED_BYTES } = {},
+) {
+  let tar;
+  try {
+    tar = zlib.gunzipSync(compressed, { maxOutputLength: maxDecompressedBytes });
+  } catch (err) {
+    throw new Error(
+      `Failed to decompress tarball within ${maxDecompressedBytes}-byte limit: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (tar.length < 1024 || tar.length % 512 !== 0) {
+    throw new Error(`Invalid tar archive length (${tar.length} bytes): must be >= 1024 and a multiple of 512.`);
+  }
+
+  const files = [];
+  const seenEntries = new Set();
+  const capturedContents = new Map();
+  const captureSet = new Set([
+    'package.json',
+    'hosts/antigravity/plugins/parley/plugin.json',
+  ]);
+
+  let offset = 0;
+  let foundTerminator = false;
+  while (offset < tar.length) {
+    const header = tar.subarray(offset, offset + 512);
+    if (isAllZeroBlock(header)) {
+      if (offset + 1024 > tar.length) {
+        throw new Error('Tarball truncated: missing second 512-byte zero terminator block.');
+      }
+      for (let rest = offset; rest < tar.length; rest += 512) {
+        if (!isAllZeroBlock(tar.subarray(rest, rest + 512))) {
+          throw new Error(`Tarball contains unexpected non-zero data after EOF terminator at offset ${rest}.`);
+        }
+      }
+      foundTerminator = true;
+      break;
+    }
+
+    const expectedChecksum = parseTarOctal(header, 148, 156, 'chksum');
+    let computedChecksum = 0;
+    for (let i = 0; i < 512; i += 1) {
+      computedChecksum += i >= 148 && i < 156 ? 0x20 : header[i];
+    }
+    if (computedChecksum !== expectedChecksum) {
+      throw new Error(
+        `Tarball header checksum mismatch at offset ${offset}: header=${expectedChecksum}, computed=${computedChecksum}.`,
+      );
+    }
+
+    const magic = header.subarray(257, 263).toString('utf8');
+    if (magic !== 'ustar\0' && magic !== 'ustar ') {
+      throw new Error(`Unsupported tar archive format at offset ${offset}: magic=${JSON.stringify(magic)}.`);
+    }
+
+    const typeflag = String.fromCharCode(header[156]);
+    if (typeflag !== '0' && typeflag !== '\0' && typeflag !== '5') {
+      throw new Error(`Unsupported tar entry typeflag ${JSON.stringify(typeflag)} at offset ${offset}.`);
+    }
+
+    const size = parseTarOctal(header, 124, 136, 'size');
+    const name = readTarString(header, 0, 100);
+    const prefix = readTarString(header, 345, 500);
+    const rawPath = prefix ? `${prefix}/${name}` : name;
+
+    if (!rawPath) {
+      throw new Error(`Tarball entry at offset ${offset} has an empty path.`);
+    }
+    if (rawPath.includes('\0') || rawPath.includes('\\')) {
+      throw new Error(`Tarball entry contains disallowed path characters: "${rawPath}".`);
+    }
+    if (rawPath.startsWith('/') || /^[A-Za-z]:/.test(rawPath)) {
+      throw new Error(`Tarball entry must not use an absolute or drive-qualified path: "${rawPath}".`);
+    }
+
+    const isDir = typeflag === '5';
+    const trimmedPath = isDir ? rawPath.replace(/\/+$/, '') : rawPath;
+    const segments = trimmedPath.split('/');
+    for (const seg of segments) {
+      if (seg === '' || seg === '.' || seg === '..') {
+        throw new Error(`Tarball entry contains invalid or traversal path segment: "${rawPath}".`);
+      }
+    }
+
+    const dataStart = offset + 512;
+    const paddedSize = Math.ceil(size / 512) * 512;
+    if (dataStart + paddedSize > tar.length) {
+      throw new Error(`Tarball entry "${rawPath}" is truncated (declared ${size} bytes).`);
+    }
+
+    if (isDir) {
+      if (size !== 0) {
+        throw new Error(`Tarball directory entry "${rawPath}" has non-zero size (${size}).`);
+      }
+      if (trimmedPath !== 'package' && !trimmedPath.startsWith('package/')) {
+        throw new Error(`Tarball directory entry must live under "package/": "${rawPath}".`);
+      }
+      if (seenEntries.has(trimmedPath)) {
+        throw new Error(`Tarball contains duplicate or colliding entry: "${trimmedPath}".`);
+      }
+      seenEntries.add(trimmedPath);
+    } else {
+      if (!trimmedPath.startsWith('package/')) {
+        throw new Error(`Tarball file entry must live under "package/": "${rawPath}".`);
+      }
+      if (seenEntries.has(trimmedPath)) {
+        throw new Error(`Tarball contains duplicate or colliding entry: "${trimmedPath}".`);
+      }
+      seenEntries.add(trimmedPath);
+      const relPath = trimmedPath.slice('package/'.length);
+      files.push(relPath);
+      if (captureSet.has(relPath)) {
+        capturedContents.set(relPath, Buffer.from(tar.subarray(dataStart, dataStart + size)));
+      }
+    }
+
+    offset = dataStart + paddedSize;
+  }
+
+  if (!foundTerminator) {
+    throw new Error('Tarball truncated: reached EOF without zero-block terminator.');
+  }
+  if (files.length === 0) {
+    throw new Error('Tarball contains no file entries.');
+  }
+
+  return { files, capturedContents };
+}
+
+export function readTarballEntries(
+  filePath,
+  {
+    maxCompressedBytes = DEFAULT_MAX_COMPRESSED_BYTES,
+    maxDecompressedBytes = DEFAULT_MAX_DECOMPRESSED_BYTES,
+  } = {},
+) {
+  const compressed = readBoundedTarballBuffer(filePath, { maxCompressedBytes });
+  return parseTarballBuffer(compressed, { maxDecompressedBytes });
+}
+
+export function assertCleanTarballEntries(files, label) {
   const required = [
     'package.json',
     'bin/parley.mjs',
@@ -231,6 +531,7 @@ function assertCleanTarballEntries(files, label) {
     assert.ok(file !== 'PLAN.md', `[${label}] Tarball must exclude PLAN.md`);
     assert.ok(file !== 'AGENTS.md', `[${label}] Tarball must exclude AGENTS.md`);
     assert.ok(file !== 'scripts/verify-pack.mjs', `[${label}] Tarball must exclude scripts/verify-pack.mjs`);
+    assert.ok(file !== 'scripts/release.mjs', `[${label}] Tarball must exclude scripts/release.mjs`);
     assert.ok(!/(^|\/)mcp_config\.json$/.test(file), `[${label}] Tarball must exclude mcp_config.json: ${file}`);
     assert.ok(!/(^|\/)\.env(\.|$)/.test(file), `[${label}] Tarball must exclude .env* files: ${file}`);
     assert.ok(!/\.local\.[^/]+$/.test(file), `[${label}] Tarball must exclude *.local.* files: ${file}`);
@@ -282,14 +583,74 @@ function verifyTarballAllowlist() {
       'Seeded gitignored/private files must not change the packed file list',
     );
     console.log(
-      `[OK] Tarball allowlist verified (${liveFiles.length} files; mcp_config.json, .env.local, *.local.*, *.log excluded)`,
+      `[OK] Tarball allowlist verified (${liveFiles.length} files; mcp_config.json, .env.local, *.local.*, *.log, scripts/release.mjs excluded)`,
     );
+    return liveFiles;
   } finally {
     fs.rmSync(auditDir, { recursive: true, force: true });
   }
 }
 
-async function verifyPackedInstallLifecycle() {
+export function verifyExternalTarball(
+  tarballPath,
+  expectedIntegrity,
+  expectedLiveFiles,
+  { repoRoot = REPO_ROOT } = {},
+) {
+  assert.ok(fs.existsSync(tarballPath), `External tarball not found: ${tarballPath}`);
+  const compressedBuffer = readBoundedTarballBuffer(tarballPath);
+  if (expectedIntegrity !== null && expectedIntegrity !== undefined) {
+    verifyTarballIntegrity(compressedBuffer, expectedIntegrity);
+  }
+  const { files, capturedContents } = parseTarballBuffer(compressedBuffer);
+  assertCleanTarballEntries(files, 'external-tarball');
+  assert.deepEqual(
+    [...files].sort(),
+    [...expectedLiveFiles].sort(),
+    'External tarball entries must match live npm pack allowlist exactly',
+  );
+
+  const checkoutPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
+  const checkoutPlugin = JSON.parse(
+    fs.readFileSync(
+      path.join(repoRoot, 'hosts', 'antigravity', 'plugins', 'parley', 'plugin.json'),
+      'utf8',
+    ),
+  );
+  const archivedPkg = JSON.parse(capturedContents.get('package.json').toString('utf8'));
+  const archivedPlugin = JSON.parse(
+    capturedContents.get('hosts/antigravity/plugins/parley/plugin.json').toString('utf8',),
+  );
+
+  assertSafePackageManifest(archivedPkg, 'external-tarball');
+  assert.equal(
+    archivedPkg.name,
+    checkoutPkg.name,
+    `Archived package.json name "${archivedPkg.name}" must match checkout "${checkoutPkg.name}"`,
+  );
+  assert.equal(
+    archivedPkg.version,
+    checkoutPkg.version,
+    `Archived package.json version "${archivedPkg.version}" must match checkout "${checkoutPkg.version}"`,
+  );
+  assert.equal(
+    archivedPlugin.version,
+    checkoutPlugin.version,
+    `Archived plugin.json version "${archivedPlugin.version}" must match checkout "${checkoutPlugin.version}"`,
+  );
+  assert.equal(
+    archivedPlugin.version,
+    archivedPkg.version,
+    'Archived plugin.json version must match archived package.json version',
+  );
+  console.log(
+    `[OK] External tarball verified (${files.length} files, ${archivedPkg.name}@${archivedPkg.version}` +
+      (expectedIntegrity ? ', SHA-512 matched' : '') +
+      ')',
+  );
+}
+
+async function verifyPackedInstallLifecycle({ externalTarballPath = null } = {}) {
   const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-pack-e2e-'));
   try {
     const packDir = path.join(workDir, 'tarball');
@@ -305,18 +666,24 @@ async function verifyPackedInstallLifecycle() {
     }
     const isolatedNode = createNodeOnlyBinDir(nodeOnlyBin);
 
-    // 1. Pack the real npm tarball.
-    const packRes = runNpm([
-      'pack',
-      '--ignore-scripts',
-      '--pack-destination',
-      packDir,
-      '--json',
-    ]);
-    assert.equal(packRes.status, 0, `npm pack failed: ${packRes.stderr}`);
-    const tarballName = parsePackEntry(packRes.stdout).filename;
-    const tarballPath = path.join(packDir, tarballName);
-    assert.ok(fs.existsSync(tarballPath), `Tarball not found: ${tarballPath}`);
+    // 1. Use the provided release tarball or pack a fresh npm tarball.
+    let tarballPath;
+    if (externalTarballPath) {
+      tarballPath = externalTarballPath;
+      assert.ok(fs.existsSync(tarballPath), `Tarball not found: ${tarballPath}`);
+    } else {
+      const packRes = runNpm([
+        'pack',
+        '--ignore-scripts',
+        '--pack-destination',
+        packDir,
+        '--json',
+      ]);
+      assert.equal(packRes.status, 0, `npm pack failed: ${packRes.stderr}`);
+      const tarballName = parsePackEntry(packRes.stdout).filename;
+      tarballPath = path.join(packDir, tarballName);
+      assert.ok(fs.existsSync(tarballPath), `Tarball not found: ${tarballPath}`);
+    }
 
     // 2. Create a synthetic `codex` CLI inside durableBin (~/.local/bin, outside scratchTmp).
     const codexScriptBody = [
@@ -359,6 +726,8 @@ async function verifyPackedInstallLifecycle() {
       'install',
       '--prefix',
       prefix1,
+      '--ignore-scripts',
+      '--offline',
       '--no-audit',
       '--no-fund',
       '--cache',
@@ -370,7 +739,8 @@ async function verifyPackedInstallLifecycle() {
     const bin1 = path.join(prefix1, 'node_modules', '.bin', IS_WIN ? 'parley.cmd' : 'parley');
     assert.ok(fs.existsSync(bin1), `Expected parley bin at ${bin1}`);
 
-    // Verify packed package.json and Antigravity plugin.json versions match identically.
+    // Verify packed package.json and Antigravity plugin.json match checkout and each other.
+    const checkoutPkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
     const installedPkgRoot = path.join(prefix1, 'node_modules', '@brunotnasc', 'parley');
     const packedPkg = JSON.parse(fs.readFileSync(path.join(installedPkgRoot, 'package.json'), 'utf8'));
     const packedPlugin = JSON.parse(
@@ -378,6 +748,18 @@ async function verifyPackedInstallLifecycle() {
         path.join(installedPkgRoot, 'hosts', 'antigravity', 'plugins', 'parley', 'plugin.json'),
         'utf8',
       ),
+    );
+    assertSafePackageManifest(checkoutPkg, 'checkout');
+    assertSafePackageManifest(packedPkg, 'installed');
+    assert.equal(
+      packedPkg.name,
+      checkoutPkg.name,
+      'Packed package.json name must match checkout package.json name',
+    );
+    assert.equal(
+      packedPkg.version,
+      checkoutPkg.version,
+      'Packed package.json version must match checkout package.json version',
     );
     assert.equal(
       packedPlugin.version,
@@ -416,6 +798,8 @@ async function verifyPackedInstallLifecycle() {
       'install',
       '--prefix',
       prefix2,
+      '--ignore-scripts',
+      '--offline',
       '--no-audit',
       '--no-fund',
       '--cache',
@@ -522,5 +906,11 @@ async function verifyPackedInstallLifecycle() {
   }
 }
 
-verifyTarballAllowlist();
-await verifyPackedInstallLifecycle();
+if (isMainModule(import.meta.url)) {
+  const { tarballPath, expectedIntegrity } = parseVerifyPackArgs(process.argv.slice(2));
+  const liveFiles = verifyTarballAllowlist();
+  if (tarballPath) {
+    verifyExternalTarball(tarballPath, expectedIntegrity, liveFiles);
+  }
+  await verifyPackedInstallLifecycle({ externalTarballPath: tarballPath });
+}
