@@ -1,7 +1,7 @@
 {
   "name": "parley",
   "displayName": "Parley",
-  "version": "0.1.0",
+  "version": "0.1.1-rc.1",
   "logo": "assets/logo.svg",
   "description": "Provider-agnostic multi-agent MCP bridge and Agent Council toolkit for consulting, reviewing with, and delegating isolated worktree tasks to external CLI agents.",
   "suggestedPrompts": [
