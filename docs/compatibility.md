@@ -20,7 +20,7 @@ Parley follows [Semantic Versioning 2.0.0](https://semver.org/) with explicit pr
 - **Minor (`0.Y.Z` → `0.(Y+1).0`):** New backward-compatible features and any deliberate pre-`1.0` breaking changes.
   - Ordinary removals or renames of public CLI flags, config keys, or MCP parameters are announced at least one release ahead (under **Deprecated** in `CHANGELOG.md`) and removed only at a minor boundary with migration instructions.
   - Safety guardrails (read-only enforcement, delegation depth ceiling, worktree confinement, config trust boundary) are never weakened in a patch release.
-- **Prereleases (`X.Y.Z-alpha.N`, `X.Y.Z-beta.N`, `X.Y.Z-rc.N`):** Published exclusively under the npm `next` dist-tag (never `latest`). Opt in explicitly via `npx @brunotnasc/parley@next setup`.
+- **Prereleases (`X.Y.Z-alpha.N`, `X.Y.Z-beta.N`, `X.Y.Z-rc.N`):** Published exclusively under the npm `next` dist-tag (never `latest`) during active prerelease cycles. Opt in explicitly via `npx @brunotnasc/parley@next setup`. Once a stable release supersedes the prerelease on `next`, the release workflow attempts to remove the `next` dist-tag automatically until the next prerelease cycle begins.
 - **Lockstep package and plugin versions:** `package.json`, `hosts/antigravity/plugins/parley/plugin.json`, and Git release tags (`vX.Y.Z`) always share the same version.
 
 ### `1.0.0` Graduation Criteria
