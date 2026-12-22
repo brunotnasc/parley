@@ -14,15 +14,19 @@ import {
 } from '../scripts/baseline.mjs';
 import {
   assertMinNpmVersion,
+  assertOidcDistTagNpmVersion,
   checkRegistryPrePublish,
   compareSemver,
   computeFileIntegrity,
+  createNpmRunner,
   isValidCalendarDate,
   mergeChangelogBodies,
   parseChangelog,
   parseFlags,
   parseSemver,
   prepareRelease,
+  pruneSupersededNextDistTag,
+  resolveEffectiveNpmRegistry,
   runReleaseCli,
   syncGitHubRelease,
   tagRelease,
@@ -1128,6 +1132,554 @@ describe('Registry pre-publish and post-publish verification helpers', () => {
       /Timed out after 2 attempt\(s\).*provenance attestation metadata not yet present/,
     );
   });
+
+  it('enforces multi-branch npm CLI floors for OIDC dist-tag management', () => {
+    assert.equal(assertOidcDistTagNpmVersion('11.21.0'), '11.21.0');
+    assert.equal(assertOidcDistTagNpmVersion('11.21.3'), '11.21.3');
+    assert.equal(assertOidcDistTagNpmVersion('12.2.0'), '12.2.0');
+    assert.equal(assertOidcDistTagNpmVersion('12.5.1+ci'), '12.5.1');
+    assert.equal(assertOidcDistTagNpmVersion('13.0.0'), '13.0.0');
+
+    for (const unsupported of [
+      '10.9.0',
+      '11.5.1',
+      '11.20.9',
+      '11.21.0-next.0',
+      '12.0.0',
+      '12.1.9',
+      '13.0.0-alpha.1',
+    ]) {
+      assert.throws(
+        () => assertOidcDistTagNpmVersion(unsupported),
+        /does not support OIDC Trusted Publishing dist-tag management/,
+      );
+    }
+  });
+
+  it('prunes superseded prerelease next dist-tags and preserves newer, non-prerelease, or absent next', async () => {
+    const noSleep = async () => {};
+    const expectedUrl = 'https://registry.npmjs.org/%40brunotnasc%2Fparley?write=true';
+
+    // Policy cases 1 & 2: 0.1.1 removes 0.1.1-rc.1, and 0.1.2 removes 0.1.1-rc.1 (with pre-delete re-check + verification retry).
+    for (const stableVersion of ['0.1.1', '0.1.2']) {
+      const seenUrls = [];
+      const npmCalls = [];
+      const payloads = [
+        { 'dist-tags': { latest: stableVersion, next: '0.1.1-rc.1' }, versions: {} },
+        { 'dist-tags': { latest: stableVersion, next: '0.1.1-rc.1' }, versions: {} },
+        { 'dist-tags': { latest: stableVersion, next: '0.1.1-rc.1' }, versions: {} },
+        { 'dist-tags': { latest: stableVersion }, versions: {} },
+      ];
+      let idx = 0;
+      const res = await pruneSupersededNextDistTag({
+        version: stableVersion,
+        npmVersion: '11.21.3',
+        effectiveRegistry: 'https://registry.npmjs.org/',
+        maxAttempts: 4,
+        delayMs: 0,
+        sleepImpl: noSleep,
+        fetchImpl: async (url) => {
+          seenUrls.push(url);
+          return { ok: true, status: 200, json: async () => payloads[idx++] };
+        },
+        runNpm: (args) => {
+          npmCalls.push(args);
+          return { status: 0, stdout: '-next: @brunotnasc/parley@0.1.1-rc.1\n', stderr: '' };
+        },
+      });
+      assert.equal(res.action, 'removed');
+      assert.equal(res.removedNext, '0.1.1-rc.1');
+      assert.equal(res.latest, stableVersion);
+      assert.equal(res.attempts, 2);
+      assert.equal(res.recoveredFromCliError, false);
+      assert.deepEqual(npmCalls, [['dist-tag', 'rm', '@brunotnasc/parley', 'next', '--fetch-retries=0']]);
+      assert.ok(seenUrls.every((u) => u === expectedUrl));
+    }
+
+    // Policy case 3: 0.1.2 preserves newer prerelease 0.2.0-rc.1 without invoking npm.
+    let called = false;
+    const preservedNewer = await pruneSupersededNextDistTag({
+      version: '0.1.2',
+      npmVersion: '11.21.3',
+      effectiveRegistry: 'https://registry.npmjs.org',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ 'dist-tags': { latest: '0.1.2', next: '0.2.0-rc.1' }, versions: {} }),
+      }),
+      runNpm: () => {
+        called = true;
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(preservedNewer.action, 'preserved');
+    assert.equal(preservedNewer.reason, 'next-newer-than-stable');
+    assert.equal(preservedNewer.next, '0.2.0-rc.1');
+    assert.equal(called, false);
+
+    // Non-prerelease next tag is preserved without invoking npm.
+    const preservedStable = await pruneSupersededNextDistTag({
+      version: '0.1.2',
+      npmVersion: '11.21.3',
+      effectiveRegistry: 'https://registry.npmjs.org',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ 'dist-tags': { latest: '0.1.2', next: '0.1.1' }, versions: {} }),
+      }),
+      runNpm: () => {
+        called = true;
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(preservedStable.action, 'preserved');
+    assert.equal(preservedStable.reason, 'next-not-prerelease');
+    assert.equal(called, false);
+
+    // Policy case 4 (and rerun idempotency): absent next is a clean no-op.
+    const noop = await pruneSupersededNextDistTag({
+      version: '0.1.2',
+      npmVersion: '11.21.3',
+      effectiveRegistry: 'https://registry.npmjs.org',
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ 'dist-tags': { latest: '0.1.2' }, versions: {} }),
+      }),
+      runNpm: () => {
+        called = true;
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(noop.action, 'noop');
+    assert.equal(noop.reason, 'next-absent');
+    assert.equal(called, false);
+
+    // Final pre-delete re-check aborts deletion cleanly if next advances before mutation.
+    let recheckIdx = 0;
+    const recheckPayloads = [
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.2.0-rc.1' }, versions: {} },
+    ];
+    const preservedByRecheck = await pruneSupersededNextDistTag({
+      version: '0.1.2',
+      npmVersion: '11.21.3',
+      effectiveRegistry: 'https://registry.npmjs.org',
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => recheckPayloads[recheckIdx++] }),
+      runNpm: () => {
+        called = true;
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(preservedByRecheck.action, 'preserved');
+    assert.equal(preservedByRecheck.next, '0.2.0-rc.1');
+    assert.equal(called, false);
+  });
+
+  it('rejects malformed next (including null), latest mismatch, prerelease targets, unsupported npm, and registry mismatch before mutating', async () => {
+    let deleteCalled = false;
+    const guardNpm = (args) => {
+      if (args[0] === 'config') {
+        return {
+          status: 0,
+          stdout: JSON.stringify({ registry: 'https://registry.npmjs.org/' }),
+          stderr: '',
+        };
+      }
+      deleteCalled = true;
+      return { status: 0, stdout: '', stderr: '' };
+    };
+
+    // resolveEffectiveNpmRegistry prefers scoped @brunotnasc:registry over default registry.
+    assert.equal(
+      resolveEffectiveNpmRegistry({
+        packageName: '@brunotnasc/parley',
+        runNpm: () => ({
+          status: 0,
+          stdout: JSON.stringify({
+            registry: 'https://registry.npmjs.org/',
+            '@brunotnasc:registry': 'https://npm.internal.example/registry/',
+          }),
+          stderr: '',
+        }),
+      }),
+      'https://npm.internal.example/registry',
+    );
+    assert.equal(
+      resolveEffectiveNpmRegistry({
+        packageName: '@brunotnasc/parley',
+        runNpm: () => ({
+          status: 0,
+          stdout: JSON.stringify({ registry: 'https://registry.npmjs.org/' }),
+          stderr: '',
+        }),
+      }),
+      'https://registry.npmjs.org',
+    );
+
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.2.0-rc.1',
+          fetchImpl: async () => {
+            throw new Error('should not fetch for prerelease target');
+          },
+          runNpm: guardNpm,
+        }),
+      /Cannot prune "next" dist-tag for prerelease version/,
+    );
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '11.21.3',
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ 'dist-tags': { latest: '0.1.1', next: '0.1.1-rc.1' }, versions: {} }),
+          }),
+          runNpm: guardNpm,
+        }),
+      /registry "latest" is "0\.1\.1", expected "0\.1\.2"/,
+    );
+    for (const badNext of [null, '', 'not-semver', 42]) {
+      await assert.rejects(
+        () =>
+          pruneSupersededNextDistTag({
+            version: '0.1.2',
+            npmVersion: '11.21.3',
+            fetchImpl: async () => ({
+              ok: true,
+              status: 200,
+              json: async () => ({ 'dist-tags': { latest: '0.1.2', next: badNext }, versions: {} }),
+            }),
+            runNpm: guardNpm,
+          }),
+        /Malformed registry response: "dist-tags\.next"|Invalid SemVer/,
+      );
+    }
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '12.1.0',
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ 'dist-tags': { latest: '0.1.2', next: '0.1.1-rc.1' }, versions: {} }),
+          }),
+          runNpm: guardNpm,
+        }),
+      /does not support OIDC Trusted Publishing dist-tag management/,
+    );
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '11.21.3',
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ 'dist-tags': { latest: '0.1.2', next: '0.1.1-rc.1' }, versions: {} }),
+          }),
+          runNpm: (args) => {
+            if (args[0] === 'config') {
+              return {
+                status: 0,
+                stdout: JSON.stringify({
+                  registry: 'https://registry.npmjs.org/',
+                  '@brunotnasc:registry': 'https://other.registry.example/',
+                }),
+                stderr: '',
+              };
+            }
+            deleteCalled = true;
+            return { status: 0, stdout: '', stderr: '' };
+          },
+        }),
+      /effective npm registry "https:\/\/other\.registry\.example" does not match target registry/,
+    );
+    assert.equal(deleteCalled, false);
+  });
+
+  it('recovers safely from ambiguous CLI errors/timeouts and never advises unconditional deletion on concurrent changes', async () => {
+    const noSleep = async () => {};
+
+    // Ambiguous CLI exit error: re-read shows next is gone -> recovers without retrying npm.
+    let errRecoverNpmCalls = 0;
+    let errRecoverFetchIdx = 0;
+    const errRecoverPayloads = [
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2' }, versions: {} },
+    ];
+    const recovered = await pruneSupersededNextDistTag({
+      version: '0.1.2',
+      npmVersion: '12.2.0',
+      effectiveRegistry: 'https://registry.npmjs.org',
+      delayMs: 0,
+      sleepImpl: noSleep,
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => errRecoverPayloads[errRecoverFetchIdx++] }),
+      runNpm: () => {
+        errRecoverNpmCalls += 1;
+        return { status: 1, stdout: '', stderr: 'E503 transient gateway reset' };
+      },
+    });
+    assert.equal(recovered.action, 'removed');
+    assert.equal(recovered.recoveredFromCliError, true);
+    assert.equal(errRecoverNpmCalls, 1);
+
+    // Thrown runner error (e.g., subprocess timeout): triggers re-read and recovers if deletion landed.
+    let timeoutNpmCalls = 0;
+    let timeoutFetchIdx = 0;
+    const timeoutPayloads = [
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2' }, versions: {} },
+    ];
+    const recoveredFromTimeout = await pruneSupersededNextDistTag({
+      version: '0.1.2',
+      npmVersion: '11.21.3',
+      effectiveRegistry: 'https://registry.npmjs.org',
+      delayMs: 0,
+      sleepImpl: noSleep,
+      fetchImpl: async () => ({ ok: true, status: 200, json: async () => timeoutPayloads[timeoutFetchIdx++] }),
+      runNpm: () => {
+        timeoutNpmCalls += 1;
+        throw new Error('npm dist-tag rm timed out after 30000ms.');
+      },
+    });
+    assert.equal(recoveredFromTimeout.action, 'removed');
+    assert.equal(recoveredFromTimeout.recoveredFromCliError, true);
+    assert.equal(timeoutNpmCalls, 1);
+
+    // Ambiguous CLI error where next is still present: safe inspect-first remediation (no unconditional rm).
+    let persistentErrNpmCalls = 0;
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '11.21.3',
+          effectiveRegistry: 'https://registry.npmjs.org',
+          delayMs: 0,
+          sleepImpl: noSleep,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} }),
+          }),
+          runNpm: () => {
+            persistentErrNpmCalls += 1;
+            return { status: 1, stdout: '', stderr: 'E403 Forbidden' };
+          },
+        }),
+      (err) => {
+        assert.match(err.message, /E403 Forbidden.*dist-tag "next" is still "0\.1\.2-rc\.1"/);
+        assert.match(err.message, /npm dist-tag ls @brunotnasc\/parley/);
+        assert.doesNotMatch(err.message, /Manual remediation: npm dist-tag rm/);
+        return true;
+      },
+    );
+    assert.equal(persistentErrNpmCalls, 1);
+
+    // Ambiguous CLI error followed by newer next (0.2.0-rc.1) or changed latest (0.1.3): warns NOT to delete next.
+    let cliNewerIdx = 0;
+    const cliNewerPayloads = [
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.2.0-rc.1' }, versions: {} },
+    ];
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '11.21.3',
+          effectiveRegistry: 'https://registry.npmjs.org',
+          delayMs: 0,
+          sleepImpl: noSleep,
+          fetchImpl: async () => ({ ok: true, status: 200, json: async () => cliNewerPayloads[cliNewerIdx++] }),
+          runNpm: () => ({ status: 1, stdout: '', stderr: 'E500' }),
+        }),
+      (err) => {
+        assert.match(err.message, /concurrent dist-tag change detected.*0\.2\.0-rc\.1/);
+        assert.match(err.message, /Do not delete "next"/);
+        assert.match(err.message, /npm dist-tag ls @brunotnasc\/parley/);
+        return true;
+      },
+    );
+
+    let cliLatestChangedIdx = 0;
+    const cliLatestChangedPayloads = [
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.3', next: '0.2.0-rc.1' }, versions: {} },
+    ];
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '11.21.3',
+          effectiveRegistry: 'https://registry.npmjs.org',
+          delayMs: 0,
+          sleepImpl: noSleep,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => cliLatestChangedPayloads[cliLatestChangedIdx++],
+          }),
+          runNpm: () => ({ status: 1, stdout: '', stderr: 'E500' }),
+        }),
+      (err) => {
+        assert.match(err.message, /registry "latest" changed unexpectedly to "0\.1\.3"/);
+        assert.match(err.message, /Do not blindly delete "next"/);
+        return true;
+      },
+    );
+
+    // createNpmRunner propagates bounded timeout and classifies ETIMEDOUT clearly.
+    let capturedOpts = null;
+    const timedOutRunner = createNpmRunner(process.env, {
+      timeoutMs: 1234,
+      spawnSyncImpl: (_exe, _args, opts) => {
+        capturedOpts = opts;
+        const err = new Error('spawnSync npm ETIMEDOUT');
+        err.code = 'ETIMEDOUT';
+        return { error: err, status: null, stdout: '', stderr: '' };
+      },
+    });
+    assert.throws(
+      () => timedOutRunner(['dist-tag', 'rm', '@brunotnasc/parley', 'next', '--fetch-retries=0']),
+      /timed out after 1234ms/,
+    );
+    assert.equal(capturedOpts?.timeout, 1234);
+    assert.equal(capturedOpts?.shell, false);
+  });
+
+  it('fast-fails on post-removal verification races, explicit next: null, and reports safe remediation on timeout', async () => {
+    const noSleep = async () => {};
+
+    // Concurrent next mutation during verification -> fast-fails on attempt 1.
+    let raceFetchIdx = 0;
+    const racePayloads = [
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.2.0-rc.1' }, versions: {} },
+    ];
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '11.21.3',
+          effectiveRegistry: 'https://registry.npmjs.org',
+          maxAttempts: 4,
+          delayMs: 0,
+          sleepImpl: noSleep,
+          fetchImpl: async () => ({ ok: true, status: 200, json: async () => racePayloads[raceFetchIdx++] }),
+          runNpm: () => ({ status: 0, stdout: '', stderr: '' }),
+        }),
+      /Concurrent dist-tag change detected.*0\.1\.2-rc\.1.*0\.2\.0-rc\.1.*Do not delete "next"/,
+    );
+    assert.equal(raceFetchIdx, 3);
+
+    // Explicit next: null during verification is rejected as malformed rather than treated as absent.
+    let nullVerifyIdx = 0;
+    const nullVerifyPayloads = [
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: null }, versions: {} },
+    ];
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '11.21.3',
+          effectiveRegistry: 'https://registry.npmjs.org',
+          maxAttempts: 4,
+          delayMs: 0,
+          sleepImpl: noSleep,
+          fetchImpl: async () => ({ ok: true, status: 200, json: async () => nullVerifyPayloads[nullVerifyIdx++] }),
+          runNpm: () => ({ status: 0, stdout: '', stderr: '' }),
+        }),
+      /Malformed registry response: "dist-tags\.next"/,
+    );
+    assert.equal(nullVerifyIdx, 3);
+
+    // Concurrent latest mutation during verification -> fast-fails on attempt 1.
+    let latestRaceFetchIdx = 0;
+    const latestRacePayloads = [
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} },
+      { 'dist-tags': { latest: '0.1.3' }, versions: {} },
+    ];
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '11.21.3',
+          effectiveRegistry: 'https://registry.npmjs.org',
+          maxAttempts: 4,
+          delayMs: 0,
+          sleepImpl: noSleep,
+          fetchImpl: async () => ({ ok: true, status: 200, json: async () => latestRacePayloads[latestRaceFetchIdx++] }),
+          runNpm: () => ({ status: 0, stdout: '', stderr: '' }),
+        }),
+      /Unexpected "latest" dist-tag change.*expected "0\.1\.2", got "0\.1\.3"/,
+    );
+    assert.equal(latestRaceFetchIdx, 3);
+
+    // Verification retry exhaustion surfaces safe inspect-first remediation.
+    await assert.rejects(
+      () =>
+        pruneSupersededNextDistTag({
+          version: '0.1.2',
+          npmVersion: '11.21.3',
+          effectiveRegistry: 'https://registry.npmjs.org',
+          maxAttempts: 2,
+          delayMs: 0,
+          sleepImpl: noSleep,
+          fetchImpl: async () => ({
+            ok: true,
+            status: 200,
+            json: async () => ({ 'dist-tags': { latest: '0.1.2', next: '0.1.2-rc.1' }, versions: {} }),
+          }),
+          runNpm: () => ({ status: 0, stdout: '', stderr: '' }),
+        }),
+      /Timed out after 2 attempt\(s\).*npm dist-tag ls @brunotnasc\/parley/,
+    );
+  });
+
+  it('validates prune-next CLI flags (rejecting --registry-url and positional args) and emits JSON output', async () => {
+    await assert.rejects(
+      () =>
+        runReleaseCli(['prune-next', '--version', '0.1.2', '--registry-url', 'https://evil.example'], {
+          stdout: () => {},
+        }),
+      /Unknown flag "--registry-url"/,
+    );
+    await assert.rejects(
+      () =>
+        runReleaseCli(['prune-next', 'extra-pos', '--version', '0.1.2'], {
+          stdout: () => {},
+        }),
+      /does not accept positional arguments/,
+    );
+
+    const outLines = [];
+    const code = await runReleaseCli(['prune-next', '--version', '0.1.2', '--attempts', '2', '--delay-ms', '0', '--json'], {
+      stdout: (line) => outLines.push(line),
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({ 'dist-tags': { latest: '0.1.2' }, versions: {} }),
+      }),
+    });
+    assert.equal(code, 0);
+    assert.equal(outLines.length, 1);
+    const parsed = JSON.parse(outLines[0]);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.action, 'noop');
+    assert.equal(parsed.version, '0.1.2');
+  });
 });
 
 describe('syncGitHubRelease idempotency, draft rejection, and latest protection', () => {
@@ -2052,15 +2604,58 @@ describe('Release workflow (.github/workflows/release.yml) structural invariants
     assert.doesNotMatch(publishBody, /NODE_AUTH_TOKEN|NPM_TOKEN/);
     assert.match(publishBody, /artifact-ids:/);
     assert.match(publishBody, /if:\s*steps\.precheck\.outputs\.action == 'publish'/);
+    assert.match(publishBody, /if:\s*needs\.prepare\.outputs\.is_prerelease == 'false'/);
+    assert.match(publishBody, /::warning title=Stale next dist-tag cleanup failed::/);
+    assert.match(publishBody, /npm dist-tag ls @brunotnasc\/parley/);
+    assert.doesNotMatch(publishBody, /process\.stdout\.write\(res\.stdout\)/);
+    assert.doesNotMatch(publishBody, /process\.stderr\.write\(res\.stderr\)/);
+    assert.doesNotMatch(publishBody, /Manual remediation:\s*npm dist-tag rm/);
     assert.match(
       publishBody,
       /npm publish "\.\/\$\{TARBALL_NAME\}" --access public --provenance --tag "\$\{DIST_TAG\}" --ignore-scripts/,
     );
     assertOrdered(
       publishBody,
-      ['scripts/release.mjs hash', '"pre-publish"', 'npm publish', '"post-publish"'],
+      ['scripts/release.mjs hash', '"pre-publish"', 'npm publish', '"post-publish"', '"prune-next"'],
       'publish-npm',
     );
+
+    // Execute the exact prune-next workflow wrapper script against a fake child emitting
+    // multiline workflow-command injection payloads to verify zero raw output escapes.
+    const pruneSectionIdx = publishBody.indexOf('name: Prune superseded next dist-tag on stable release');
+    assert.ok(pruneSectionIdx >= 0);
+    const pruneSection = publishBody.slice(pruneSectionIdx);
+    const scriptMatch = /node -e '\n([\s\S]*?)\n\s*'/.exec(pruneSection);
+    assert.ok(scriptMatch, 'Expected inline node -e script in prune-next workflow step');
+    const wrapperDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-wf-prune-'));
+    try {
+      fs.mkdirSync(path.join(wrapperDir, 'scripts'), { recursive: true });
+      fs.writeFileSync(
+        path.join(wrapperDir, 'scripts', 'release.mjs'),
+        `process.stdout.write('::error::injected-stdout\\n100% raw\\r\\n');\n` +
+          `process.stderr.write('::error::injected-stderr\\n50% bad\\r\\n');\n` +
+          `process.exit(1);\n`,
+        'utf8',
+      );
+      const runRes = spawnSync(process.execPath, ['-e', scriptMatch[1]], {
+        cwd: wrapperDir,
+        env: { ...process.env, VERSION: '0.1.2' },
+        encoding: 'utf8',
+        shell: false,
+        windowsHide: true,
+      });
+      assert.equal(runRes.status, 0, 'Cleanup failure wrapper must remain non-blocking');
+      assert.equal(runRes.stderr, '', 'Raw child stderr must not be forwarded');
+      const lines = runRes.stdout.trim().split(/\r?\n/);
+      assert.equal(lines.length, 1, 'Expected exactly one sanitized warning line');
+      assert.ok(lines[0].startsWith('::warning title=Stale next dist-tag cleanup failed::'));
+      assert.match(lines[0], /%0A/);
+      assert.match(lines[0], /50%25 bad/);
+      assert.match(lines[0], /npm dist-tag ls @brunotnasc\/parley/);
+      assert.doesNotMatch(lines[0], /npm dist-tag rm/);
+    } finally {
+      fs.rmSync(wrapperDir, { recursive: true, force: true });
+    }
 
     assert.match(ghReleaseBody, /needs:\s*\[prepare,\s*publish-npm\]/);
     assert.match(ghReleaseBody, /contents:\s*write/);

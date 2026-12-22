@@ -32,8 +32,11 @@ export const PLUGIN_MANIFEST_REL_PATH = path.join(
 );
 export const DEFAULT_REGISTRY_URL = 'https://registry.npmjs.org';
 export const MIN_OIDC_NPM_VERSION = '11.5.1';
+export const MIN_OIDC_DIST_TAG_NPM_11_VERSION = '11.21.0';
+export const MIN_OIDC_DIST_TAG_NPM_12_VERSION = '12.2.0';
 export const DEFAULT_MAX_TARBALL_BYTES = 16 * 1024 * 1024;
 export const DEFAULT_REGISTRY_TIMEOUT_MS = 15_000;
+export const DEFAULT_NPM_COMMAND_TIMEOUT_MS = 30_000;
 
 const CANONICAL_CATEGORIES = Object.freeze([
   'Added',
@@ -965,6 +968,26 @@ export function assertMinNpmVersion(versionString, minVersion = MIN_OIDC_NPM_VER
   return parsed.raw;
 }
 
+/**
+ * Verifies npm CLI support for tokenless OIDC Trusted Publishing `npm dist-tag` commands
+ * (requires npm >=11.21.0 on 11.x, >=12.2.0 on 12.x, or >=13.0.0).
+ */
+export function assertOidcDistTagNpmVersion(versionString) {
+  const trimmed = String(versionString ?? '').trim();
+  const parsed = parseSemver(trimmed, { allowBuildMetadata: true });
+  const supported =
+    (parsed.major === 11 && compareSemver(parsed, MIN_OIDC_DIST_TAG_NPM_11_VERSION) >= 0) ||
+    (parsed.major === 12 && compareSemver(parsed, MIN_OIDC_DIST_TAG_NPM_12_VERSION) >= 0) ||
+    compareSemver(parsed, '13.0.0') >= 0;
+  if (!supported) {
+    throw new Error(
+      `npm CLI ${parsed.raw} does not support OIDC Trusted Publishing dist-tag management ` +
+        `(minimum required: >=${MIN_OIDC_DIST_TAG_NPM_11_VERSION} on npm 11.x or >=${MIN_OIDC_DIST_TAG_NPM_12_VERSION} on npm 12.x).`,
+    );
+  }
+  return parsed.raw;
+}
+
 function validatePackumentShape(packument) {
   if (!isPlainObject(packument)) {
     throw new Error('Malformed registry response: packument must be a JSON object.');
@@ -1259,6 +1282,388 @@ export async function verifyRegistryPublished({
   );
 }
 
+export function createNpmRunner(
+  env = process.env,
+  { timeoutMs = DEFAULT_NPM_COMMAND_TIMEOUT_MS, spawnSyncImpl = spawnSync } = {},
+) {
+  return function runNpm(args) {
+    const resolved = resolveNpmInvocation(env);
+    const res = spawnSyncImpl(resolved.executable, [...resolved.prefixArgs, ...args], {
+      env,
+      encoding: 'utf8',
+      shell: false,
+      windowsHide: true,
+      timeout: timeoutMs,
+    });
+    if (res.error) {
+      if (res.error.code === 'ETIMEDOUT') {
+        throw new Error(`npm ${args.join(' ')} timed out after ${timeoutMs}ms.`);
+      }
+      throw new Error(`Failed to run npm ${args.join(' ')}: ${res.error.message}`);
+    }
+    return {
+      status: res.status ?? 1,
+      stdout: res.stdout ?? '',
+      stderr: res.stderr ?? '',
+    };
+  };
+}
+
+function normalizeRegistryUrl(rawUrl, label = 'registry URL') {
+  if (typeof rawUrl !== 'string' || rawUrl.trim().length === 0) {
+    throw new Error(`Invalid ${label}: expected a non-empty URL.`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(rawUrl.trim());
+  } catch {
+    throw new Error(`Invalid ${label}: "${rawUrl}".`);
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error(`Unsupported ${label} protocol "${parsed.protocol}" in "${rawUrl}".`);
+  }
+  return parsed.toString().replace(/\/+$/, '');
+}
+
+/**
+ * Resolves the effective npm registry URL for `packageName` (honoring `@scope:registry`
+ * before falling back to default `registry`) via `npm config list --json`.
+ */
+export function resolveEffectiveNpmRegistry({
+  packageName = PACKAGE_NAME,
+  runNpm = createNpmRunner(),
+} = {}) {
+  const res = runNpm(['config', 'list', '--json']);
+  if (res.status !== 0) {
+    const detail = (res.stderr || res.stdout || `exit code ${res.status}`).trim();
+    throw new Error(`Unable to determine effective npm registry via "npm config list --json": ${detail}`);
+  }
+  let cfg;
+  try {
+    cfg = JSON.parse(res.stdout);
+  } catch (err) {
+    throw new Error(
+      `Malformed JSON from "npm config list --json": ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (!isPlainObject(cfg)) {
+    throw new Error('Malformed JSON from "npm config list --json": expected an object.');
+  }
+  const scope = packageName.startsWith('@') && packageName.includes('/')
+    ? packageName.slice(0, packageName.indexOf('/'))
+    : null;
+  const scopedRegistry = scope ? cfg[`${scope}:registry`] : undefined;
+  const effectiveRaw =
+    typeof scopedRegistry === 'string' && scopedRegistry.trim().length > 0
+      ? scopedRegistry
+      : cfg.registry;
+  return normalizeRegistryUrl(effectiveRaw, 'effective npm registry');
+}
+
+function hasExplicitNextProperty(distTags) {
+  return Object.prototype.hasOwnProperty.call(distTags, 'next') && distTags.next !== undefined;
+}
+
+function inspectNextDistTagEligibility(distTags, targetParsed, packageName) {
+  if (typeof distTags.latest !== 'string' || distTags.latest.trim().length === 0) {
+    throw new Error(
+      `Malformed registry response: "${packageName}" is missing a valid "dist-tags.latest" baseline.`,
+    );
+  }
+  const latest = parseSemver(distTags.latest).raw;
+  if (latest !== targetParsed.raw) {
+    throw new Error(
+      `Refusing to prune "next" dist-tag: registry "latest" is "${latest}", expected "${targetParsed.raw}".`,
+    );
+  }
+  if (!hasExplicitNextProperty(distTags)) {
+    return {
+      eligible: false,
+      result: {
+        ok: true,
+        action: 'noop',
+        reason: 'next-absent',
+        version: targetParsed.raw,
+        latest,
+        removedNext: null,
+        attempts: 0,
+      },
+    };
+  }
+  if (typeof distTags.next !== 'string' || distTags.next.trim().length === 0) {
+    throw new Error('Malformed registry response: "dist-tags.next" must be a non-empty SemVer string.');
+  }
+  const nextParsed = parseSemver(distTags.next);
+  if (!nextParsed.isPrerelease) {
+    return {
+      eligible: false,
+      result: {
+        ok: true,
+        action: 'preserved',
+        reason: 'next-not-prerelease',
+        version: targetParsed.raw,
+        latest,
+        next: nextParsed.raw,
+        removedNext: null,
+        attempts: 0,
+      },
+    };
+  }
+  if (compareSemver(nextParsed, targetParsed) > 0) {
+    return {
+      eligible: false,
+      result: {
+        ok: true,
+        action: 'preserved',
+        reason: 'next-newer-than-stable',
+        version: targetParsed.raw,
+        latest,
+        next: nextParsed.raw,
+        removedNext: null,
+        attempts: 0,
+      },
+    };
+  }
+  return {
+    eligible: true,
+    latest,
+    nextParsed,
+  };
+}
+
+function formatSafePruneRemediation(packageName, version) {
+  return (
+    `Inspect current dist-tags with "npm dist-tag ls ${packageName}" and remove "next" only if it still ` +
+    `points to a superseded prerelease (or re-run "node scripts/release.mjs prune-next --version ${version}").`
+  );
+}
+
+/**
+ * Removes a superseded prerelease `next` dist-tag after a stable release is verified on `latest`:
+ * - requires a stable target version and fresh registry `dist-tags.latest === version`
+ * - no-ops when `next` is absent; preserves `next` when non-prerelease or newer than `version`
+ * - rejects explicit `next: null` or malformed dist-tag values
+ * - verifies npm CLI OIDC dist-tag support (>=11.21.0 / >=12.2.0) and effective registry match
+ * - performs a final fresh eligibility check immediately before `npm dist-tag rm --fetch-retries=0`
+ * - re-reads fresh registry state on CLI failure/timeout rather than blindly retrying a deletion
+ * - verifies `next` removal and unchanged `latest` with bounded uncached retries
+ */
+export async function pruneSupersededNextDistTag({
+  packageName = PACKAGE_NAME,
+  version,
+  registryUrl = DEFAULT_REGISTRY_URL,
+  maxAttempts = 6,
+  delayMs = 5000,
+  timeoutMs = DEFAULT_REGISTRY_TIMEOUT_MS,
+  npmVersion = null,
+  effectiveRegistry = null,
+  fetchImpl = fetch,
+  sleepImpl = defaultSleep,
+  runNpm = createNpmRunner(),
+} = {}) {
+  const parsed = parseSemver(version);
+  if (parsed.isPrerelease) {
+    throw new Error(`Cannot prune "next" dist-tag for prerelease version "${parsed.raw}".`);
+  }
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1) {
+    throw new Error(`maxAttempts must be a positive integer (got ${maxAttempts}).`);
+  }
+  if (!Number.isInteger(delayMs) || delayMs < 0) {
+    throw new Error(`delayMs must be a non-negative integer (got ${delayMs}).`);
+  }
+  const normalizedTargetRegistry = normalizeRegistryUrl(registryUrl, 'registryUrl');
+  const safeRemediation = formatSafePruneRemediation(packageName, parsed.raw);
+
+  const initialPackument = await fetchPackument({
+    packageName,
+    registryUrl: normalizedTargetRegistry,
+    timeoutMs,
+    bypassCache: true,
+    fetchImpl,
+  });
+  const { distTags: initialDistTags } = validatePackumentShape(initialPackument);
+  const initialCheck = inspectNextDistTagEligibility(initialDistTags, parsed, packageName);
+  if (!initialCheck.eligible) {
+    return initialCheck.result;
+  }
+
+  const resolvedNpmVersion = assertOidcDistTagNpmVersion(npmVersion ?? getLocalNpmVersion());
+  const resolvedEffectiveRegistry = normalizeRegistryUrl(
+    effectiveRegistry ?? resolveEffectiveNpmRegistry({ packageName, runNpm }),
+    'effective npm registry',
+  );
+  if (resolvedEffectiveRegistry !== normalizedTargetRegistry) {
+    throw new Error(
+      `Refusing to prune "next" dist-tag: effective npm registry "${resolvedEffectiveRegistry}" does not match target registry "${normalizedTargetRegistry}".`,
+    );
+  }
+
+  // Final fresh eligibility re-check immediately before mutation to narrow the check-to-delete window.
+  const preDeletePackument = await fetchPackument({
+    packageName,
+    registryUrl: normalizedTargetRegistry,
+    timeoutMs,
+    bypassCache: true,
+    fetchImpl,
+  });
+  const { distTags: preDeleteDistTags } = validatePackumentShape(preDeletePackument);
+  const preDeleteCheck = inspectNextDistTagEligibility(preDeleteDistTags, parsed, packageName);
+  if (!preDeleteCheck.eligible) {
+    return preDeleteCheck.result;
+  }
+  const { nextParsed } = preDeleteCheck;
+
+  let cliError = null;
+  let cliRes = null;
+  try {
+    cliRes = runNpm(['dist-tag', 'rm', packageName, 'next', '--fetch-retries=0']);
+  } catch (err) {
+    cliError = err instanceof Error ? err.message : String(err);
+  }
+  if (!cliError && cliRes.status !== 0) {
+    const detail = (cliRes.stderr || cliRes.stdout || `exit code ${cliRes.status}`).trim();
+    cliError = `npm dist-tag rm ${packageName} next failed (status ${cliRes.status}): ${detail}`;
+  }
+
+  if (cliError) {
+    let recheckPackument;
+    try {
+      recheckPackument = await fetchPackument({
+        packageName,
+        registryUrl: normalizedTargetRegistry,
+        timeoutMs,
+        bypassCache: true,
+        fetchImpl,
+      });
+    } catch (recheckErr) {
+      throw new Error(
+        `${cliError}; registry re-check also failed (${recheckErr instanceof Error ? recheckErr.message : String(recheckErr)}). ${safeRemediation}`,
+      );
+    }
+
+    const { distTags: recheckDistTags } = validatePackumentShape(recheckPackument);
+    if (typeof recheckDistTags.latest !== 'string' || recheckDistTags.latest.trim().length === 0) {
+      throw new Error(
+        `${cliError}; registry re-check missing valid "dist-tags.latest". ${safeRemediation}`,
+      );
+    }
+    const recheckLatest = parseSemver(recheckDistTags.latest).raw;
+    if (recheckLatest !== parsed.raw) {
+      throw new Error(
+        `${cliError}; registry "latest" changed unexpectedly to "${recheckLatest}" (expected "${parsed.raw}"). Do not blindly delete "next"; ${safeRemediation}`,
+      );
+    }
+    if (!hasExplicitNextProperty(recheckDistTags)) {
+      return {
+        ok: true,
+        action: 'removed',
+        reason: 'recovered-after-cli-error',
+        version: parsed.raw,
+        latest: recheckLatest,
+        removedNext: nextParsed.raw,
+        npmVersion: resolvedNpmVersion,
+        recoveredFromCliError: true,
+        cliError,
+        attempts: 1,
+      };
+    }
+    if (typeof recheckDistTags.next !== 'string' || recheckDistTags.next.trim().length === 0) {
+      throw new Error(
+        `${cliError}; registry re-check returned malformed "dist-tags.next". ${safeRemediation}`,
+      );
+    }
+    const recheckNextParsed = parseSemver(recheckDistTags.next);
+    if (recheckNextParsed.raw !== nextParsed.raw) {
+      throw new Error(
+        `${cliError}; concurrent dist-tag change detected ("next" is now "${recheckNextParsed.raw}", was "${nextParsed.raw}"). Do not delete "next" unless confirmed superseded; inspect with "npm dist-tag ls ${packageName}".`,
+      );
+    }
+    throw new Error(
+      `${cliError}; dist-tag "next" is still "${recheckNextParsed.raw}". ${safeRemediation}`,
+    );
+  }
+
+  let lastPendingReason = 'unknown';
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    let packument;
+    try {
+      packument = await fetchPackument({
+        packageName,
+        registryUrl: normalizedTargetRegistry,
+        timeoutMs,
+        bypassCache: true,
+        fetchImpl,
+      });
+    } catch (err) {
+      lastPendingReason = `registry query failed: ${err instanceof Error ? err.message : String(err)}`;
+      if (attempt < maxAttempts) {
+        await sleepImpl(delayMs);
+        continue;
+      }
+      break;
+    }
+
+    let distTags;
+    try {
+      ({ distTags } = validatePackumentShape(packument));
+    } catch (err) {
+      lastPendingReason = err instanceof Error ? err.message : String(err);
+      if (attempt < maxAttempts) {
+        await sleepImpl(delayMs);
+        continue;
+      }
+      break;
+    }
+
+    if (typeof distTags.latest !== 'string' || distTags.latest.trim().length === 0) {
+      lastPendingReason = 'registry response missing dist-tags.latest';
+      if (attempt < maxAttempts) {
+        await sleepImpl(delayMs);
+        continue;
+      }
+      break;
+    }
+    const verifiedLatest = parseSemver(distTags.latest).raw;
+    if (verifiedLatest !== parsed.raw) {
+      throw new Error(
+        `Unexpected "latest" dist-tag change while verifying "next" removal: expected "${parsed.raw}", got "${verifiedLatest}". Do not blindly delete "next"; inspect with "npm dist-tag ls ${packageName}".`,
+      );
+    }
+
+    if (!hasExplicitNextProperty(distTags)) {
+      return {
+        ok: true,
+        action: 'removed',
+        reason: 'superseded-prerelease-removed',
+        version: parsed.raw,
+        latest: verifiedLatest,
+        removedNext: nextParsed.raw,
+        npmVersion: resolvedNpmVersion,
+        recoveredFromCliError: false,
+        attempts: attempt,
+      };
+    }
+    if (typeof distTags.next !== 'string' || distTags.next.trim().length === 0) {
+      throw new Error('Malformed registry response: "dist-tags.next" must be a non-empty SemVer string.');
+    }
+    const verifiedNext = parseSemver(distTags.next).raw;
+    if (verifiedNext !== nextParsed.raw) {
+      throw new Error(
+        `Concurrent dist-tag change detected: "next" changed from "${nextParsed.raw}" to "${verifiedNext}" during cleanup. Do not delete "next" unless confirmed superseded; inspect with "npm dist-tag ls ${packageName}".`,
+      );
+    }
+
+    lastPendingReason = `dist-tag "next" is still "${verifiedNext}"`;
+    if (attempt < maxAttempts) {
+      await sleepImpl(delayMs);
+    }
+  }
+
+  throw new Error(
+    `Timed out after ${maxAttempts} attempt(s) verifying removal of "next" dist-tag ("${nextParsed.raw}") for "${packageName}": ${lastPendingReason}. ${safeRemediation}`,
+  );
+}
+
 /**
  * Idempotently creates or verifies a published GitHub Release for a release tag:
  * - rejects unpublished draft releases
@@ -1484,6 +1889,7 @@ function formatHelp() {
     '  node scripts/release.mjs hash <filePath>',
     '  node scripts/release.mjs pre-publish --version <v> --dist-tag <tag> --integrity <sha512-...> [--prerelease] [--min-npm 11.5.1] [--json]',
     '  node scripts/release.mjs post-publish --version <v> --dist-tag <tag> --integrity <sha512-...> [--prerelease] [--pre-publish-latest <v>] [--attempts 12] [--delay-ms 5000] [--json]',
+    '  node scripts/release.mjs prune-next --version <v> [--attempts 6] [--delay-ms 5000] [--json]',
     '  node scripts/release.mjs github-release --tag vX.Y.Z --target-sha <sha> --notes-file <path> [--prerelease] [--json]',
   ].join('\n');
 }
@@ -1516,6 +1922,7 @@ function getLocalNpmVersion(env = process.env) {
     encoding: 'utf8',
     shell: false,
     windowsHide: true,
+    timeout: DEFAULT_NPM_COMMAND_TIMEOUT_MS,
   });
   if (res.error || res.status !== 0) {
     throw new Error(`Unable to determine npm version: ${res.error?.message ?? res.stderr.trim()}`);
@@ -1523,7 +1930,18 @@ function getLocalNpmVersion(env = process.env) {
   return res.stdout.trim();
 }
 
-export async function runReleaseCli(argv, { repoRoot = getRepoRoot(), stdout = console.log } = {}) {
+export async function runReleaseCli(
+  argv,
+  {
+    repoRoot = getRepoRoot(),
+    stdout = console.log,
+    fetchImpl = fetch,
+    runNpm = undefined,
+    npmVersion = null,
+    effectiveRegistry = null,
+    sleepImpl = defaultSleep,
+  } = {},
+) {
   const [command, ...rest] = argv;
   if (!command || command === '--help' || command === '-h' || command === 'help') {
     stdout(formatHelp());
@@ -1699,6 +2117,39 @@ export async function runReleaseCli(argv, { repoRoot = getRepoRoot(), stdout = c
       stdout(
         `[OK] Verified ${PACKAGE_NAME}@${result.version} on registry after ${result.attempts} attempt(s) (dist-tag=${result.distTag}, provenance=${result.provenancePredicateType}).`,
       );
+    }
+    return 0;
+  }
+
+  if (command === 'prune-next') {
+    assertAllowedFlags(flags, ['version', 'attempts', 'delay-ms', 'json']);
+    if (positionals.length > 0) {
+      throw new Error('prune-next does not accept positional arguments.');
+    }
+    const maxAttempts = flags.has('attempts') ? Number(flags.get('attempts')) : 6;
+    const delayMs = flags.has('delay-ms') ? Number(flags.get('delay-ms')) : 5000;
+    const result = await pruneSupersededNextDistTag({
+      version: String(flags.get('version') ?? ''),
+      maxAttempts,
+      delayMs,
+      fetchImpl,
+      ...(runNpm ? { runNpm } : {}),
+      ...(npmVersion !== null ? { npmVersion } : {}),
+      ...(effectiveRegistry !== null ? { effectiveRegistry } : {}),
+      sleepImpl,
+    });
+    if (flags.get('json') === true) {
+      stdout(JSON.stringify(result));
+    } else if (result.action === 'removed') {
+      stdout(
+        `[OK] Removed superseded "next" dist-tag (${result.removedNext}) for ${PACKAGE_NAME}@${result.version} after ${result.attempts} verification attempt(s).`,
+      );
+    } else if (result.action === 'preserved') {
+      stdout(
+        `[OK] Preserved "next" dist-tag (${result.next}) for ${PACKAGE_NAME}@${result.version} (${result.reason}).`,
+      );
+    } else {
+      stdout(`[OK] No "next" dist-tag to prune for ${PACKAGE_NAME}@${result.version}.`);
     }
     return 0;
   }

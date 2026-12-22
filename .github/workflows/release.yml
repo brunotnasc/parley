@@ -308,6 +308,67 @@ jobs:
             process.exit(res.status ?? 1);
           '
 
+      - name: Prune superseded next dist-tag on stable release
+        if: needs.prepare.outputs.is_prerelease == 'false'
+        shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const { spawnSync } = require("node:child_process");
+            const escapeWorkflowData = (text) =>
+              String(text)
+                .replace(/%/g, "%25")
+                .replace(/\r/g, "%0D")
+                .replace(/\n/g, "%0A");
+            const res = spawnSync(
+              process.execPath,
+              [
+                "scripts/release.mjs",
+                "prune-next",
+                "--version",
+                process.env.VERSION,
+                "--attempts",
+                "6",
+                "--delay-ms",
+                "5000",
+                "--json",
+              ],
+              { encoding: "utf8" },
+            );
+            if (res.status === 0) {
+              try {
+                const data = JSON.parse(res.stdout || "{}");
+                if (typeof data.version === "string" && data.version.length > 0) {
+                  if (data.action === "removed" && typeof data.removedNext === "string") {
+                    console.log(
+                      `[OK] Removed superseded next dist-tag (${data.removedNext}) for @brunotnasc/parley@${data.version}.`,
+                    );
+                    process.exit(0);
+                  } else if (data.action === "preserved" && typeof data.next === "string") {
+                    console.log(
+                      `[OK] Preserved next dist-tag (${data.next}) for @brunotnasc/parley@${data.version} (${data.reason}).`,
+                    );
+                    process.exit(0);
+                  } else if (data.action === "noop") {
+                    console.log(`[OK] No next dist-tag to prune for @brunotnasc/parley@${data.version}.`);
+                    process.exit(0);
+                  }
+                }
+              } catch {
+                // Fall through to sanitized warning if child returned unexpected stdout.
+              }
+            }
+            const raw = (res.stderr || res.stdout || `exit code ${res.status ?? 1}`).trim();
+            const remediation = raw.includes("npm dist-tag ls")
+              ? ""
+              : " Inspect dist-tags with \"npm dist-tag ls @brunotnasc/parley\" and remove \"next\" only if it still points to a superseded prerelease.";
+            console.log(
+              `::warning title=Stale next dist-tag cleanup failed::${escapeWorkflowData(`${raw}${remediation}`)}`,
+            );
+          '
+
   github-release:
     name: Create GitHub Release
     needs: [prepare, publish-npm]
