@@ -708,6 +708,11 @@ export async function prepareRelease({
     }
   }
 
+  const promotedSet = new Set(promotedFromPrereleases);
+  const remainingSections =
+    promotedSet.size > 0
+      ? changelog.sections.filter((s) => !promotedSet.has(s.version))
+      : changelog.sections;
   const updatedSections = [
     {
       version: target.raw,
@@ -715,7 +720,7 @@ export async function prepareRelease({
       body: releaseNotes,
       parsed: target,
     },
-    ...changelog.sections,
+    ...remainingSections,
   ];
   const updatedChangelog = renderChangelog({
     eol: changelog.eol,
