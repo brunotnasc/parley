@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 - Authoritative per-operation adapter declarations (`operations`, `nativeLinks`, `configuredDefaults`) derived from a single source of truth and deep-frozen at registration, surfaced in `parley_providers` as additive `continuity` (companion eligibility and native-link metadata) and `configuredDefaults` (`model`, `reasoningEffort`, `profile` from Parley config).
 - Strict three-state session identity verification (requested vs. observed vs. verified `sessionId`) with self-describing completed `continuity: { operation, confirmed, resumable }`, failure `errorCode` (`session_identity_unconfirmed`, `session_identity_mismatch`), `processExecuted`, and effective per-job `route` metadata.
