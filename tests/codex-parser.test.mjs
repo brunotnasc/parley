@@ -5,12 +5,21 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  classifyCodexFailureLine,
   classifyCodexLoginStatus,
   createCodexOutputParser,
   createCodexProvider,
   parseCodexOutput,
+  parseCodexSessionReference,
+  resolveCodexRoute,
 } from '../src/providers/codex.mjs';
-import { assertProviderAdapter } from '../src/providers/base.mjs';
+import {
+  FAILURE_CODES,
+  PRE_JOB_ERROR_CODES,
+  assertProviderAdapter,
+  deriveContinuityContract,
+} from '../src/providers/base.mjs';
+import { ProviderRegistry } from '../src/providers/registry.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.join(__dirname, 'fixtures');
@@ -105,8 +114,9 @@ describe('Codex JSONL parser', () => {
   });
 
   it('streams lines incrementally via createCodexOutputParser and marks terminal events', () => {
+    const streamUuid = '00000000-0000-4000-8000-000000000010';
     const parser = createCodexOutputParser();
-    const s1 = parser.pushLine(JSON.stringify({ type: 'thread.started', thread_id: 'sess-stream-1' }));
+    const s1 = parser.pushLine(JSON.stringify({ type: 'thread.started', thread_id: streamUuid }));
     const s2 = parser.pushLine(
       JSON.stringify({ type: 'item.completed', item: { id: 'item_0', type: 'agent_message', text: 'Streamed OK' } }),
     );
@@ -114,15 +124,26 @@ describe('Codex JSONL parser', () => {
       JSON.stringify({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 2 } }),
     );
 
-    assert.equal(s1.sessionId, 'sess-stream-1');
+    assert.equal(s1.sessionId, streamUuid);
+    assert.equal(s1.identityEvent, true);
     assert.equal(s1.isTerminal, false);
     assert.equal(s2.eventType, 'item.completed:agent_message');
     assert.equal(s3.isTerminal, true);
 
     const finalized = parser.finalize('', 0);
     assert.equal(finalized.ok, true);
-    assert.equal(finalized.sessionId, 'sess-stream-1');
+    assert.equal(finalized.sessionId, streamUuid);
     assert.equal(finalized.response, 'Streamed OK');
+    assert.equal(finalized.failureCode, null);
+    assert.deepEqual(finalized.failureEvidence, []);
+    assert.deepEqual(finalized.identityEvidence, {
+      authoritative: true,
+      eventCount: 1,
+      firstValidSessionId: streamUuid,
+      observedSessionIds: [streamUuid],
+      invalid: false,
+      conflict: false,
+    });
   });
 });
 
@@ -734,5 +755,908 @@ describe('Codex provider authentication detection', () => {
       provider.normalizeSessionId('aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee'),
       'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee',
     );
+  });
+});
+
+describe('Provider adapter contract, continuity declarations, and registry detection hardening', () => {
+  function createMinimalValidAdapter(overrides = {}) {
+    const operations = {
+      ask: {
+        supported: true,
+        enforcedReadOnly: true,
+        identity: {
+          semantics: 'creates',
+          evidenceEvents: ['thread.started'],
+          requireConfirmation: true,
+          comparison: 'provider-normalized',
+          resumable: true,
+        },
+      },
+      resume: {
+        supported: true,
+        enforcedReadOnly: true,
+        identity: {
+          semantics: 'continues',
+          evidenceEvents: ['thread.started'],
+          requireConfirmation: true,
+          comparison: 'provider-normalized',
+          resumable: true,
+        },
+      },
+      review: {
+        supported: true,
+        enforcedReadOnly: true,
+        identity: {
+          semantics: 'creates',
+          evidenceEvents: ['thread.started'],
+          requireConfirmation: false,
+          comparison: 'provider-normalized',
+          resumable: false,
+        },
+      },
+      worktreeEdit: {
+        supported: true,
+        enforcedReadOnly: false,
+        identity: {
+          semantics: 'creates',
+          evidenceEvents: ['thread.started'],
+          requireConfirmation: true,
+          comparison: 'provider-normalized',
+          resumable: true,
+        },
+      },
+      worktreeResume: {
+        supported: true,
+        enforcedReadOnly: false,
+        identity: {
+          semantics: 'continues',
+          evidenceEvents: ['thread.started'],
+          requireConfirmation: true,
+          comparison: 'provider-normalized',
+          resumable: true,
+        },
+      },
+    };
+    return {
+      id: 'synth',
+      displayName: 'Synthetic CLI',
+      defaultVendor: 'synth-vendor',
+      operations,
+      capabilities: {
+        ask: true,
+        resume: true,
+        review: true,
+        worktreeEdit: true,
+        worktreeResume: true,
+      },
+      nativeLinks: {
+        schemes: ['synth'],
+        acceptReadOnly: true,
+        generate: true,
+        uriTemplate: 'synth://sessions/{sessionId}',
+      },
+      configuredDefaults: {
+        model: '  synth-model  ',
+        reasoningEffort: 'medium',
+        profile: null,
+      },
+      async detect() {
+        return { available: true, version: '1.0.0', resolvedCommand: 'synth', error: null };
+      },
+      buildAskInvocation: () => ({}),
+      buildResumeInvocation: () => ({}),
+      buildReviewInvocation: () => ({}),
+      buildWorktreeEditInvocation: () => ({}),
+      buildWorktreeResumeInvocation: () => ({}),
+      parseOutput: () => ({ ok: true }),
+      parseSessionReference(raw) {
+        const m = /^synth:\/\/sessions\/([0-9a-f-]+)$/i.exec(raw);
+        if (m) return { sessionId: m[1], source: 'native-uri' };
+        return { sessionId: raw, source: 'id' };
+      },
+      normalizeSessionId: (id) => String(id).trim().toLowerCase(),
+      ...overrides,
+    };
+  }
+
+  it('validates operations, nativeLinks, configuredDefaults, async hooks, and deep-freezes validated structures', () => {
+    const codex = createCodexProvider({ model: 'gpt-5-example', reasoningEffort: 'high' });
+    assert.doesNotThrow(() => assertProviderAdapter(codex));
+    assert.equal(Object.isFrozen(codex.operations), true);
+    assert.equal(Object.isFrozen(codex.operations.ask), true);
+    assert.equal(Object.isFrozen(codex.operations.ask.identity), true);
+    assert.equal(Object.isFrozen(codex.operations.ask.identity.evidenceEvents), true);
+    assert.equal(Object.isFrozen(codex.capabilities), true);
+    assert.equal(Object.isFrozen(codex.nativeLinks), true);
+    assert.equal(Object.isFrozen(codex.nativeLinks.schemes), true);
+    assert.equal(Object.isFrozen(codex.configuredDefaults), true);
+    assert.deepEqual(deriveContinuityContract(codex), {
+      enforcedReadOnly: true,
+      resumableById: true,
+      authoritativeCreation: true,
+      authoritativeContinuation: true,
+      nativeLinks: {
+        schemes: ['codex'],
+        acceptReadOnly: true,
+        generate: true,
+        uriTemplate: 'codex://threads/{sessionId}',
+      },
+    });
+
+    // Mutable custom adapter gets deep-frozen and normalized on registration/assertion.
+    const mutable = createMinimalValidAdapter();
+    assertProviderAdapter(mutable);
+    assert.equal(Object.isFrozen(mutable.operations), true);
+    assert.equal(Object.isFrozen(mutable.operations.ask), true);
+    assert.equal(Object.isFrozen(mutable.operations.ask.identity), true);
+    assert.equal(Object.isFrozen(mutable.operations.ask.identity.evidenceEvents), true);
+    assert.equal(Object.isFrozen(mutable.nativeLinks), true);
+    assert.equal(Object.isFrozen(mutable.nativeLinks.schemes), true);
+    assert.equal(Object.isFrozen(mutable.configuredDefaults), true);
+    assert.deepEqual(mutable.configuredDefaults, {
+      model: 'synth-model',
+      reasoningEffort: 'medium',
+      profile: null,
+    });
+    assert.throws(() => {
+      mutable.operations.ask.enforcedReadOnly = false;
+    }, TypeError);
+    assert.throws(() => {
+      mutable.nativeLinks.schemes.push('evil');
+    }, TypeError);
+
+    // Operation capability parity mismatch & writable enforcedReadOnly contradiction
+    const parityBad = createMinimalValidAdapter();
+    parityBad.operations.review.supported = false;
+    assert.throws(() => assertProviderAdapter(parityBad), /must match `capabilities\.review`/);
+
+    const writableReadOnly = createMinimalValidAdapter();
+    writableReadOnly.operations.worktreeEdit.enforcedReadOnly = true;
+    assert.throws(
+      () => assertProviderAdapter(writableReadOnly),
+      /writable operation `operations\.worktreeEdit` cannot declare `enforcedReadOnly: true`/,
+    );
+
+    // Semantic contradictions
+    const noEvidence = createMinimalValidAdapter();
+    noEvidence.operations.ask.identity.evidenceEvents = [];
+    assert.throws(
+      () => assertProviderAdapter(noEvidence),
+      /requires confirmation but declares no `evidenceEvents`/,
+    );
+
+    const ephemeralResumable = createMinimalValidAdapter();
+    ephemeralResumable.operations.review.identity.semantics = 'ephemeral';
+    ephemeralResumable.operations.review.identity.resumable = true;
+    assert.throws(
+      () => assertProviderAdapter(ephemeralResumable),
+      /cannot declare `resumable: true`/,
+    );
+
+    const noneConfirm = createMinimalValidAdapter();
+    noneConfirm.operations.review.identity.semantics = 'none';
+    noneConfirm.operations.review.identity.requireConfirmation = true;
+    assert.throws(
+      () => assertProviderAdapter(noneConfirm),
+      /cannot declare `requireConfirmation: true`/,
+    );
+
+    const resumeNotContinues = createMinimalValidAdapter();
+    resumeNotContinues.operations.resume.identity.semantics = 'branches';
+    assert.throws(
+      () => assertProviderAdapter(resumeNotContinues),
+      /supported continuation `operations\.resume` must declare semantics "continues"/,
+    );
+
+    // nativeLinks rejections: acceptWritable, bad uriTemplate, failed round-trip
+    assert.throws(
+      () =>
+        assertProviderAdapter(
+          createMinimalValidAdapter({
+            nativeLinks: {
+              schemes: ['synth'],
+              acceptReadOnly: true,
+              acceptWritable: true,
+              generate: true,
+              uriTemplate: 'synth://sessions/{sessionId}',
+            },
+          }),
+        ),
+      /acceptWritable/,
+    );
+
+    for (const badTemplate of [
+      'synth://sessions/no-placeholder',
+      'SYNTH://sessions/{sessionId}',
+      'other://sessions/{sessionId}',
+      'synth://sessions/{sessionId}?q=1',
+      'synth://sessions/{sessionId}#frag',
+      'synth://user@sessions/{sessionId}',
+    ]) {
+      assert.throws(
+        () =>
+          assertProviderAdapter(
+            createMinimalValidAdapter({
+              nativeLinks: {
+                schemes: ['synth'],
+                acceptReadOnly: true,
+                generate: true,
+                uriTemplate: badTemplate,
+              },
+            }),
+          ),
+        /uriTemplate/,
+        `expected bad uriTemplate "${badTemplate}" to be rejected`,
+      );
+    }
+
+    assert.throws(
+      () =>
+        assertProviderAdapter(
+          createMinimalValidAdapter({
+            parseSessionReference: () => ({
+              sessionId: '00000000-0000-4000-8000-000000000001',
+              source: 'id',
+            }),
+          }),
+        ),
+      /round-trip validation/,
+    );
+
+    // Async parser / normalizer rejected
+    assert.throws(
+      () =>
+        assertProviderAdapter(
+          createMinimalValidAdapter({
+            parseSessionReference: async (raw) => ({ sessionId: raw, source: 'id' }),
+          }),
+        ),
+      /must be synchronous/,
+    );
+    assert.throws(
+      () =>
+        assertProviderAdapter(
+          createMinimalValidAdapter({
+            normalizeSessionId: async (id) => id,
+          }),
+        ),
+      /must be synchronous/,
+    );
+
+    // configuredDefaults validation
+    assert.throws(
+      () =>
+        assertProviderAdapter(
+          createMinimalValidAdapter({
+            configuredDefaults: { model: 'ok', extraKey: 'bad' },
+          }),
+        ),
+      /Unexpected key "extraKey"/,
+    );
+    assert.throws(
+      () =>
+        assertProviderAdapter(
+          createMinimalValidAdapter({
+            configuredDefaults: { model: 'bad\nmodel' },
+          }),
+        ),
+      /control characters/,
+    );
+    assert.throws(
+      () =>
+        assertProviderAdapter(
+          createMinimalValidAdapter({
+            configuredDefaults: { model: 123 },
+          }),
+        ),
+      /must be a string or null/,
+    );
+  });
+
+  it('hardens ProviderRegistry.detectAll against spoofing, malformed payloads, invalid authStatus, and thrown errors', async () => {
+    const registry = new ProviderRegistry({ defaultProvider: 'spoof' });
+    registry.register({
+      ...createMinimalValidAdapter({
+        id: 'spoof',
+        displayName: 'Authoritative Name',
+        defaultVendor: 'authoritative-vendor',
+        configuredDefaults: { model: 'declared-model', reasoningEffort: 'low', profile: 'team' },
+      }),
+      async detect() {
+        return {
+          available: true,
+          version: 'synth 2.0.0',
+          resolvedCommand: '/bin/synth',
+          authStatus: 'authenticated',
+          authDetail: 'Signed in.',
+          authHint: null,
+          error: null,
+          // Spoofing attempts that must all be ignored/overridden:
+          id: 'hijacked',
+          displayName: 'Fake Name',
+          defaultVendor: '',
+          isDefault: false,
+          capabilities: { ask: false, resume: false, review: false, worktreeEdit: false, worktreeResume: false },
+          continuity: { enforcedReadOnly: false },
+          configuredDefaults: { model: 'evil-model', reasoningEffort: null, profile: null },
+          extraInjectedField: 'should-not-appear',
+        };
+      },
+    });
+    registry.register({
+      ...createMinimalValidAdapter({ id: 'returns-null' }),
+      async detect() {
+        return null;
+      },
+    });
+    registry.register({
+      ...createMinimalValidAdapter({ id: 'returns-array' }),
+      async detect() {
+        return ['bad'];
+      },
+    });
+    registry.register({
+      ...createMinimalValidAdapter({ id: 'bad-available' }),
+      async detect() {
+        return { available: 'yes', version: '1.0', resolvedCommand: 'x', error: null };
+      },
+    });
+    registry.register({
+      ...createMinimalValidAdapter({ id: 'bad-auth-status' }),
+      async detect() {
+        return {
+          available: true,
+          version: '1.0',
+          resolvedCommand: 'x',
+          authStatus: 'signed-in',
+          error: null,
+        };
+      },
+    });
+    registry.register({
+      ...createMinimalValidAdapter({ id: 'throws-detect', defaultVendor: 'throw-vendor' }),
+      async detect() {
+        throw new Error('probe crashed');
+      },
+    });
+
+    const results = await registry.detectAll();
+    const byId = Object.fromEntries(results.map((r) => [r.id, r]));
+
+    assert.equal(byId.spoof.id, 'spoof');
+    assert.equal(byId.spoof.displayName, 'Authoritative Name');
+    assert.equal(byId.spoof.defaultVendor, 'authoritative-vendor');
+    assert.equal(byId.spoof.isDefault, true);
+    assert.equal(byId.spoof.available, true);
+    assert.equal(byId.spoof.version, 'synth 2.0.0');
+    assert.equal(byId.spoof.resolvedCommand, '/bin/synth');
+    assert.equal(byId.spoof.authStatus, 'authenticated');
+    assert.equal(byId.spoof.capabilities.ask, true);
+    assert.equal(byId.spoof.continuity.enforcedReadOnly, true);
+    assert.equal(byId.spoof.continuity.nativeLinks.uriTemplate, 'synth://sessions/{sessionId}');
+    assert.deepEqual(byId.spoof.configuredDefaults, {
+      model: 'declared-model',
+      reasoningEffort: 'low',
+      profile: 'team',
+    });
+    assert.equal(Object.hasOwn(byId.spoof, 'extraInjectedField'), false);
+
+    for (const badId of ['returns-null', 'returns-array', 'bad-available', 'bad-auth-status']) {
+      const entry = byId[badId];
+      assert.equal(entry.available, false, badId);
+      assert.equal(entry.version, null, badId);
+      assert.equal(entry.resolvedCommand, null, badId);
+      assert.equal(entry.authStatus, 'unknown', badId);
+      assert.equal(entry.authDetail, null, badId);
+      assert.equal(entry.authHint, null, badId);
+      assert.equal(typeof entry.error, 'string', badId);
+      assert.ok(entry.error.length > 0, badId);
+      assert.equal(entry.continuity.enforcedReadOnly, true, badId);
+      assert.deepEqual(entry.configuredDefaults, {
+        model: 'synth-model',
+        reasoningEffort: 'medium',
+        profile: null,
+      });
+    }
+
+    assert.equal(byId['throws-detect'].available, false);
+    assert.equal(byId['throws-detect'].authStatus, 'unknown');
+    assert.equal(byId['throws-detect'].defaultVendor, 'throw-vendor');
+    assert.equal(byId['throws-detect'].error, 'probe crashed');
+    assert.equal(byId['throws-detect'].continuity.enforcedReadOnly, true);
+    assert.deepEqual(byId['throws-detect'].configuredDefaults, {
+      model: 'synth-model',
+      reasoningEffort: 'medium',
+      profile: null,
+    });
+  });
+});
+
+describe('Codex session reference parsing & effective route resolution', () => {
+  const lowerUuid = '00000000-0000-4000-8000-000000000011';
+  const upperUuid = 'AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEEE';
+
+  it('enforces the full parseCodexSessionReference validation matrix', () => {
+    // Valid bare canonical UUIDs (preserving hex casing, trimming ASCII spaces only)
+    assert.deepEqual(parseCodexSessionReference(lowerUuid, { operation: 'resume' }), {
+      sessionId: lowerUuid,
+      source: 'id',
+    });
+    assert.deepEqual(parseCodexSessionReference(`  ${upperUuid}  `, { operation: 'resume' }), {
+      sessionId: upperUuid,
+      source: 'id',
+    });
+    assert.deepEqual(parseCodexSessionReference(upperUuid, { operation: 'worktreeResume' }), {
+      sessionId: upperUuid,
+      source: 'id',
+    });
+
+    // Valid native Codex thread URIs on read-only resume only (preserving UUID casing)
+    assert.deepEqual(
+      parseCodexSessionReference(`codex://threads/${lowerUuid}`, { operation: 'resume' }),
+      { sessionId: lowerUuid, source: 'native-uri' },
+    );
+    assert.deepEqual(
+      parseCodexSessionReference(`  codex://threads/${upperUuid}  `, { operation: 'resume' }),
+      { sessionId: upperUuid, source: 'native-uri' },
+    );
+
+    // Native URI rejected on worktreeResume with SESSION_URI_NOT_ALLOWED
+    assert.throws(
+      () => parseCodexSessionReference(`codex://threads/${lowerUuid}`, { operation: 'worktreeResume' }),
+      (err) => err.errorCode === PRE_JOB_ERROR_CODES.SESSION_URI_NOT_ALLOWED,
+    );
+
+    // Foreign URI schemes rejected with SESSION_PROVIDER_CONFLICT
+    for (const foreignUri of [
+      `claude://sessions/${lowerUuid}`,
+      `https://example.invalid/threads/${lowerUuid}`,
+      `OTHER://threads/${lowerUuid}`,
+      `codex-alt://threads/${lowerUuid}`,
+    ]) {
+      for (const operation of ['resume', 'worktreeResume']) {
+        assert.throws(
+          () => parseCodexSessionReference(foreignUri, { operation }),
+          (err) => err.errorCode === PRE_JOB_ERROR_CODES.SESSION_PROVIDER_CONFLICT,
+          `expected ${foreignUri} on ${operation} to throw SESSION_PROVIDER_CONFLICT`,
+        );
+      }
+    }
+
+    // Bare thread names rejected on BOTH resume and worktreeResume
+    for (const bareName of ['my-thread-name', 'sess-123', '--last', '-c', '', '   ']) {
+      for (const operation of ['resume', 'worktreeResume']) {
+        assert.throws(
+          () => parseCodexSessionReference(bareName, { operation }),
+          (err) => err.errorCode === PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+          `expected ${JSON.stringify(bareName)} on ${operation} to throw INVALID_SESSION_REFERENCE`,
+        );
+      }
+    }
+
+    // Control characters rejected BEFORE ASCII space stripping
+    for (const ctrlRef of [
+      `\t${lowerUuid}`,
+      `${lowerUuid}\n`,
+      `${lowerUuid}\r`,
+      `${lowerUuid}\x00`,
+      `  ${lowerUuid}\x1f  `,
+      `\tcodex://threads/${lowerUuid}`,
+      `codex://threads/${lowerUuid}\n`,
+    ]) {
+      assert.throws(
+        () => parseCodexSessionReference(ctrlRef, { operation: 'resume' }),
+        (err) => err.errorCode === PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+        `expected control char ref ${JSON.stringify(ctrlRef)} to fail`,
+      );
+    }
+
+    // Unicode whitespace rejected (only ASCII 0x20 outer spaces are trimmed)
+    for (const ws of ['\u00a0', '\ufeff', '\u2028', '\u2029']) {
+      assert.throws(
+        () => parseCodexSessionReference(`${ws}${lowerUuid}`, { operation: 'resume' }),
+        (err) => err.errorCode === PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+      );
+      assert.throws(
+        () => parseCodexSessionReference(`${lowerUuid}${ws}`, { operation: 'resume' }),
+        (err) => err.errorCode === PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+      );
+      assert.throws(
+        () => parseCodexSessionReference(`codex://threads/${lowerUuid}${ws}`, { operation: 'resume' }),
+        (err) => err.errorCode === PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+      );
+    }
+
+    // Malformed codex: URI grammar variations rejected with INVALID_SESSION_REFERENCE
+    for (const badUri of [
+      `CODEX://threads/${lowerUuid}`,
+      `codex://THREADS/${lowerUuid}`,
+      `codex:/threads/${lowerUuid}`,
+      `codex:///threads/${lowerUuid}`,
+      `codex:threads/${lowerUuid}`,
+      `codex://threads/${lowerUuid}/`,
+      `codex://threads/${lowerUuid}/extra`,
+      `codex://threads/${lowerUuid}?foo=1`,
+      `codex://threads/${lowerUuid}#frag`,
+      `codex://user@threads/${lowerUuid}`,
+      `codex://threads:443/${lowerUuid}`,
+      `codex://threads/%300000000-0000-4000-8000-000000000011`,
+      'codex://threads/not-a-uuid',
+    ]) {
+      assert.throws(
+        () => parseCodexSessionReference(badUri, { operation: 'resume' }),
+        (err) => err.errorCode === PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+        `expected malformed URI ${badUri} to throw INVALID_SESSION_REFERENCE`,
+      );
+    }
+
+    // Non-string inputs rejected
+    for (const nonString of [null, undefined, 42, {}]) {
+      assert.throws(
+        () => parseCodexSessionReference(nonString, { operation: 'resume' }),
+        (err) => err.errorCode === PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+      );
+    }
+
+    // buildResumeInvocation enforces bare canonical UUID directly (rejects URI and thread names)
+    const provider = createCodexProvider();
+    assert.throws(
+      () =>
+        provider.buildResumeInvocation({
+          cwd: '/workspace/example',
+          sessionId: `codex://threads/${lowerUuid}`,
+          prompt: 'Hi',
+        }),
+      /bare canonical UUID/,
+    );
+    assert.throws(
+      () =>
+        provider.buildResumeInvocation({
+          cwd: '/workspace/example',
+          sessionId: 'named-thread',
+          prompt: 'Hi',
+        }),
+      /bare canonical UUID/,
+    );
+  });
+
+  it('resolves effective route consistently across configuredDefaults and all 5 invocation builders', () => {
+    const configured = createCodexProvider({
+      model: 'default-model',
+      reasoningEffort: 'medium',
+      profile: 'fast',
+      extraConfig: {
+        model: 'extra-model',
+        review_model: 'review-only-model',
+        model_reasoning_effort: 'low',
+      },
+    });
+    assert.deepEqual(configured.configuredDefaults, {
+      model: 'default-model',
+      reasoningEffort: 'medium',
+      profile: 'fast',
+    });
+
+    const viaExtraOnly = createCodexProvider({
+      extraConfig: {
+        model: 'extra-model',
+        model_reasoning_effort: 'high',
+        MODEL: 'wrong-case-model',
+        MODEL_REASONING_EFFORT: 'wrong-case-effort',
+      },
+    });
+    assert.deepEqual(viaExtraOnly.configuredDefaults, {
+      model: 'extra-model',
+      reasoningEffort: 'high',
+      profile: null,
+    });
+    const extraAsk = viaExtraOnly.buildAskInvocation({ cwd: '/workspace/example', prompt: 'Hello' });
+    assert.deepEqual(extraAsk.route, {
+      model: 'extra-model',
+      reasoningEffort: 'high',
+      profile: null,
+    });
+    assert.equal(extraAsk.args.includes('-m'), false, 'extraConfig.model must not duplicate -m');
+    assert.equal(
+      extraAsk.args.filter((a) => a.startsWith('model_reasoning_effort=')).length,
+      1,
+      'extraConfig.model_reasoning_effort must not be duplicated',
+    );
+
+    // Every builder attaches route with exact operation precedence
+    const base = { cwd: '/workspace/example', prompt: 'Inspect' };
+    assert.deepEqual(configured.buildAskInvocation(base).route, {
+      model: 'default-model',
+      reasoningEffort: 'medium',
+      profile: 'fast',
+    });
+    assert.deepEqual(
+      configured.buildResumeInvocation({ ...base, sessionId: lowerUuid, model: 'call-model' }).route,
+      {
+        model: 'call-model',
+        reasoningEffort: 'medium',
+        profile: 'fast',
+      },
+    );
+    assert.deepEqual(configured.buildReviewInvocation({ cwd: base.cwd }).route, {
+      model: 'review-only-model',
+      reasoningEffort: 'medium',
+      profile: 'fast',
+    });
+    assert.deepEqual(
+      configured.buildWorktreeEditInvocation({
+        ...base,
+        worktreeVerified: true,
+        reasoningEffort: 'xhigh',
+      }).route,
+      {
+        model: 'default-model',
+        reasoningEffort: 'xhigh',
+        profile: 'fast',
+      },
+    );
+    assert.deepEqual(
+      configured.buildWorktreeResumeInvocation({
+        ...base,
+        sessionId: lowerUuid,
+        worktreeVerified: true,
+        profile: 'deep',
+      }).route,
+      {
+        model: 'default-model',
+        reasoningEffort: 'medium',
+        profile: 'deep',
+      },
+    );
+
+    // Rejects whitespace-only, control-char, and non-string route parameters
+    for (const key of ['model', 'reasoningEffort', 'profile']) {
+      for (const bad of ['', '   ', 'bad\nval', 123]) {
+        assert.throws(
+          () => resolveCodexRoute({ [key]: bad }, {}),
+          new RegExp(`parameter "${key}"`),
+        );
+        assert.throws(
+          () => resolveCodexRoute({}, { [key]: bad }),
+          new RegExp(`parameter "${key}"`),
+        );
+        assert.throws(
+          () => configured.buildAskInvocation({ ...base, [key]: bad }),
+          new RegExp(`parameter "${key}"`),
+        );
+      }
+    }
+  });
+});
+
+describe('Codex authoritative identity evidence and lock failure classification', () => {
+  const uuidA = '00000000-0000-4000-8000-0000000000a1';
+  const uuidAUpper = '00000000-0000-4000-8000-0000000000A1';
+  const uuidB = '00000000-0000-4000-8000-0000000000b2';
+
+  it('rejects invalid thread_id values in thread.started across both parser and extractEventSummary', () => {
+    const provider = createCodexProvider();
+    const invalidEvents = [
+      { type: 'thread.started' },
+      { type: 'thread.started', thread_id: null },
+      { type: 'thread.started', thread_id: 42 },
+      { type: 'thread.started', thread_id: '' },
+      { type: 'thread.started', thread_id: ` ${uuidA} ` },
+      { type: 'thread.started', thread_id: `${uuidA}\n` },
+      { type: 'thread.started', thread_id: 'non-uuid-session-name' },
+    ];
+
+    for (const evt of invalidEvents) {
+      const line = JSON.stringify(evt);
+      const summary = provider.extractEventSummary(line);
+      assert.equal(summary.identityEvent, true);
+      assert.equal(summary.sessionIdInvalid, true);
+      assert.equal(summary.sessionId, undefined);
+
+      const stdout = [
+        line,
+        JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'ok' } }),
+        JSON.stringify({ type: 'turn.completed' }),
+      ].join('\n');
+      const parsed = parseCodexOutput(stdout, '', 0);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.sessionId, null);
+      assert.equal(parsed.identityEvidence.invalid, true);
+      assert.equal(parsed.identityEvidence.eventCount, 1);
+      assert.equal(parsed.identityEvidence.firstValidSessionId, null);
+      assert.deepEqual(parsed.identityEvidence.observedSessionIds, []);
+    }
+  });
+
+  it('handles A -> A idempotently (including UUID case equivalents), latches A -> B -> A conflict while reporting actual emitted IDs, and caps observedSessionIds at 5', () => {
+    // A -> A (case-folded equivalent) is idempotent
+    const sameParser = createCodexOutputParser();
+    const first = sameParser.pushLine(JSON.stringify({ type: 'thread.started', thread_id: uuidAUpper }));
+    const second = sameParser.pushLine(JSON.stringify({ type: 'thread.started', thread_id: uuidA }));
+    sameParser.pushLine(JSON.stringify({ type: 'turn.completed' }));
+    assert.equal(first.sessionId, uuidAUpper);
+    assert.equal(second.sessionId, uuidA);
+    const sameOut = sameParser.finalize('', 0);
+    assert.equal(sameOut.sessionId, uuidAUpper);
+    assert.deepEqual(sameOut.identityEvidence, {
+      authoritative: true,
+      eventCount: 2,
+      firstValidSessionId: uuidAUpper,
+      observedSessionIds: [uuidAUpper],
+      invalid: false,
+      conflict: false,
+    });
+
+    // A -> B -> A latches conflict and emits actual newly emitted ID on every event
+    const conflictParser = createCodexOutputParser();
+    const e1 = conflictParser.pushLine(JSON.stringify({ type: 'thread.started', thread_id: uuidA }));
+    const e2 = conflictParser.pushLine(JSON.stringify({ type: 'thread.started', thread_id: uuidB }));
+    const e3 = conflictParser.pushLine(JSON.stringify({ type: 'thread.started', thread_id: uuidA }));
+    conflictParser.pushLine(JSON.stringify({ type: 'turn.completed' }));
+    assert.equal(e1.sessionId, uuidA);
+    assert.equal(e2.sessionId, uuidB);
+    assert.equal(e3.sessionId, uuidA);
+    const conflictOut = conflictParser.finalize('', 0);
+    assert.equal(conflictOut.sessionId, null);
+    assert.deepEqual(conflictOut.identityEvidence, {
+      authoritative: true,
+      eventCount: 3,
+      firstValidSessionId: uuidA,
+      observedSessionIds: [uuidA, uuidB],
+      invalid: false,
+      conflict: true,
+    });
+
+    // Observed session IDs cap at 5 with observedTruncated: true on 6th distinct UUID
+    const capParser = createCodexOutputParser();
+    const uuids = [1, 2, 3, 4, 5, 6].map((n) => `00000000-0000-4000-8000-00000000000${n}`);
+    for (const id of uuids) {
+      capParser.pushLine(JSON.stringify({ type: 'thread.started', thread_id: id }));
+    }
+    capParser.pushLine(JSON.stringify({ type: 'turn.completed' }));
+    const capOut = capParser.finalize('', 0);
+    assert.equal(capOut.sessionId, null);
+    assert.equal(capOut.identityEvidence.conflict, true);
+    assert.equal(capOut.identityEvidence.eventCount, 6);
+    assert.deepEqual(capOut.identityEvidence.observedSessionIds, uuids.slice(0, 5));
+    assert.equal(capOut.identityEvidence.observedTruncated, true);
+  });
+
+  it('classifies lock contention across buried stderr, priority eviction, pre-truncation lines, streaming/full parity, masked turn.failed, provisional stdout, recovery, and content immunity', () => {
+    assert.equal(
+      classifyCodexFailureLine('ERROR: thread already has an active writer'),
+      FAILURE_CODES.VENDOR_ACTIVE_WRITER,
+    );
+    assert.equal(
+      classifyCodexFailureLine('sqlite error: database is locked (SQLITE_BUSY)'),
+      FAILURE_CODES.SQLITE_BUSY,
+    );
+    assert.equal(classifyCodexFailureLine('ordinary diagnostic line'), null);
+
+    // 1. Early vendor_active_writer buried behind >200 stderr lines + priority eviction of sqlite_busy
+    const buriedLines = [
+      'stderr: sqlite error database is locked #1',
+      'stderr: SQLITE_BUSY #2',
+      'stderr: SQLITE_LOCKED #3',
+      'stderr: database table is locked #4',
+      'stderr: fatal: thread already has an active writer (sensitive-host-token)',
+      ...Array.from({ length: 220 }, (_, i) => `stderr: noisy tail line ${i}`),
+    ];
+    const streamParser = createCodexOutputParser();
+    for (const line of buriedLines) {
+      streamParser.pushStderrLine(line);
+    }
+    const streamRes = streamParser.finalize(buriedLines.slice(-50).join('\n'), 1);
+    const fullRes = parseCodexOutput('', buriedLines.join('\n'), 1);
+    assert.equal(streamRes.failureCode, FAILURE_CODES.VENDOR_ACTIVE_WRITER);
+    assert.equal(fullRes.failureCode, FAILURE_CODES.VENDOR_ACTIVE_WRITER);
+    assert.deepEqual(streamRes.failureEvidence, fullRes.failureEvidence);
+    assert.equal(streamRes.failureEvidence.length, 4);
+    assert.ok(
+      streamRes.failureEvidence.some((e) => e.code === FAILURE_CODES.VENDOR_ACTIVE_WRITER),
+      'vendor_active_writer must evict a lower-priority sqlite_busy entry',
+    );
+
+    // 2. Classification occurs BEFORE 240-char evidence truncation
+    const longPrefix = 'x'.repeat(260);
+    const longLockLine = `${longPrefix} thread already has an active writer`;
+    const longRes = parseCodexOutput('', longLockLine, 1);
+    assert.equal(longRes.failureCode, FAILURE_CODES.VENDOR_ACTIVE_WRITER);
+    assert.equal(longRes.failureEvidence.length, 1);
+    assert.equal(longRes.failureEvidence[0].line.length, 240);
+    assert.ok(longRes.failureEvidence[0].line.endsWith('...'));
+
+    // 3. turn.failed masking stderr lock appends fixed sanitized text without leaking raw stderr
+    const maskedStdout = [
+      JSON.stringify({ type: 'thread.started', thread_id: uuidA }),
+      JSON.stringify({ type: 'turn.failed', error: { message: 'Stream disconnected' } }),
+    ].join('\n');
+    const maskedActive = parseCodexOutput(
+      maskedStdout,
+      'stderr: /private/secret/path thread already has an active writer',
+      1,
+    );
+    assert.equal(maskedActive.failureCode, FAILURE_CODES.VENDOR_ACTIVE_WRITER);
+    assert.equal(
+      maskedActive.error,
+      'Stream disconnected (Codex reported an active writer lock on this thread.)',
+    );
+    assert.equal(maskedActive.error.includes('/private/secret/path'), false);
+
+    const maskedSqlite = parseCodexOutput(
+      maskedStdout,
+      'stderr: /private/secret/db SQLITE_BUSY',
+      1,
+    );
+    assert.equal(maskedSqlite.failureCode, FAILURE_CODES.SQLITE_BUSY);
+    assert.equal(
+      maskedSqlite.error,
+      'Stream disconnected (Codex reported SQLite lock contention.)',
+    );
+    assert.equal(maskedSqlite.error.includes('/private/secret/db'), false);
+
+    // 4. Provisional non-JSON lock line: classified when no JSONL arrives, discarded once JSONL starts
+    const nonJsonOnly = parseCodexOutput('fatal: thread already has an active writer\n', '', 1);
+    assert.equal(nonJsonOnly.failureCode, FAILURE_CODES.VENDOR_ACTIVE_WRITER);
+    assert.equal(nonJsonOnly.failureEvidence[0].source, 'stdout');
+
+    const discardedProvisional = parseCodexOutput(
+      [
+        'banner: thread already has an active writer',
+        JSON.stringify({ type: 'thread.started', thread_id: uuidA }),
+        JSON.stringify({ type: 'turn.failed', error: { message: 'Unrelated network timeout' } }),
+      ].join('\n'),
+      '',
+      1,
+    );
+    assert.equal(discardedProvisional.failureCode, FAILURE_CODES.UNKNOWN);
+    assert.deepEqual(discardedProvisional.failureEvidence, []);
+
+    // 5. Recoverable error followed by clean turn.completed emits failureCode: null and empty evidence
+    const recoveredAfterLock = parseCodexOutput(
+      [
+        JSON.stringify({ type: 'thread.started', thread_id: uuidA }),
+        JSON.stringify({ type: 'error', message: 'Transient SQLITE_BUSY retry' }),
+        JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'Done' } }),
+        JSON.stringify({ type: 'turn.completed' }),
+      ].join('\n'),
+      'stderr: transient SQLITE_BUSY',
+      0,
+    );
+    assert.equal(recoveredAfterLock.ok, true);
+    assert.equal(recoveredAfterLock.failureCode, null);
+    assert.deepEqual(recoveredAfterLock.failureEvidence, []);
+    assert.deepEqual(recoveredAfterLock.warnings, ['Transient SQLITE_BUSY retry']);
+
+    // 6. False-positive immunity for agent_message and command_execution content
+    const contentFalsePositive = parseCodexOutput(
+      [
+        JSON.stringify({ type: 'thread.started', thread_id: uuidA }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: {
+            id: 'i1',
+            type: 'agent_message',
+            text: 'The error "already has an active writer" and SQLITE_BUSY happen under concurrent access.',
+          },
+        }),
+        JSON.stringify({
+          type: 'item.completed',
+          item: {
+            id: 'i2',
+            type: 'command_execution',
+            command: 'grep "database is locked" logs.txt',
+            aggregated_output: 'already has an active writer\nSQLITE_BUSY',
+            exit_code: 0,
+            status: 'completed',
+          },
+        }),
+      ].join('\n'),
+      '',
+      1,
+    );
+    assert.equal(contentFalsePositive.ok, false);
+    assert.equal(contentFalsePositive.failureCode, FAILURE_CODES.UNKNOWN);
+    assert.deepEqual(contentFalsePositive.failureEvidence, []);
   });
 });

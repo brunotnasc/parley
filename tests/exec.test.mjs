@@ -200,6 +200,56 @@ describe('exec utilities', () => {
     assert.equal(result.exitCode, null);
   });
 
+  it('waits for close on post-spawn child error (pid defined), drains late stdout lines, and preserves first postSpawnError', async () => {
+    const streamed = [];
+    const timeline = [];
+    const postErr = new Error('synthetic post-spawn error');
+    const secondErr = new Error('secondary post-spawn error');
+    let settled = false;
+    let settledAfterError = null;
+    let handle;
+
+    handle = spawnProcess({
+      command: process.execPath,
+      args: [
+        '-e',
+        'console.log("early-line"); setTimeout(() => { console.log("late-line-after-error"); }, 120);',
+      ],
+      onStdoutLine: (line) => {
+        streamed.push(line);
+        timeline.push(`stdout:${line}`);
+        if (line === 'early-line') {
+          assert.equal(typeof handle.child.pid, 'number');
+          handle.child.emit('error', postErr);
+          handle.child.emit('error', secondErr);
+          timeline.push('emitted-post-spawn-error');
+          setImmediate(() => {
+            settledAfterError = settled;
+          });
+        }
+      },
+    });
+
+    handle.promise.then(() => {
+      settled = true;
+      timeline.push('promise-settled');
+    });
+
+    const result = await handle.promise;
+    assert.equal(settledAfterError, false, 'post-spawn error must not settle promise before close');
+    assert.equal(result.spawnFailed, false);
+    assert.equal(result.error, postErr);
+    assert.equal(result.exitCode, 0);
+    assert.deepEqual(streamed, ['early-line', 'late-line-after-error']);
+    assert.match(result.stdout, /late-line-after-error/);
+    assert.ok(
+      timeline.indexOf('emitted-post-spawn-error') < timeline.indexOf('stdout:late-line-after-error'),
+    );
+    assert.ok(
+      timeline.indexOf('stdout:late-line-after-error') < timeline.indexOf('promise-settled'),
+    );
+  });
+
   it('filters PARLEY_EXTRA_PATH safely (rejecting node_modules/.bin, _npx, and project bins while allowing $HOME bins)', () => {
     const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-extrapath-'));
     try {
