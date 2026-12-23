@@ -532,7 +532,9 @@ export class JobManager {
         elapsedMs,
         ...(!job.processSettled ? { terminationPending: true } : {}),
         ...(job.warnings.length > 0 || diagnostics ? { warnings: job.warnings } : {}),
-        ...(diagnostics ? { ...attributionField, action: job.action, timings: { ...job.timings } } : {}),
+        ...(diagnostics
+          ? { ...attributionField, ...routeField, action: job.action, timings: { ...job.timings } }
+          : {}),
         ...extra,
       };
     }
@@ -550,6 +552,7 @@ export class JobManager {
       ...(diagnostics
         ? {
             ...attributionField,
+            ...routeField,
             action: job.action,
             timings: { ...job.timings },
             recentEvents: job.events.toArray(10),

@@ -18,6 +18,7 @@ import {
   PRE_JOB_ERROR_CODES,
   assertProviderAdapter,
   deriveContinuityContract,
+  resolveOperationDescriptor,
 } from '../src/providers/base.mjs';
 import { ProviderRegistry } from '../src/providers/registry.mjs';
 
@@ -1170,6 +1171,106 @@ describe('Provider adapter contract, continuity declarations, and registry detec
       profile: null,
     });
   });
+
+  it('keeps validated declarations immutable across mutable, shallow-frozen, deeply-frozen, and non-writable adapter shapes', async () => {
+    const makeMutableDeclarations = () => {
+      const base = createMinimalValidAdapter();
+      return {
+        capabilities: { ...base.capabilities },
+        operations: structuredClone(base.operations),
+        nativeLinks: structuredClone(base.nativeLinks),
+        configuredDefaults: { model: 'cfg-model', reasoningEffort: 'low', profile: 'team' },
+      };
+    };
+
+    // 1. Shallow-frozen adapter with retained external mutable nested references
+    const shallowDecls = makeMutableDeclarations();
+    const shallowFrozen = Object.freeze({
+      ...createMinimalValidAdapter({ id: 'shallow-frozen' }),
+      ...shallowDecls,
+    });
+
+    // 2. Non-writable operations/nativeLinks/configuredDefaults/capabilities properties
+    const nonWritableDecls = makeMutableDeclarations();
+    const nonWritable = createMinimalValidAdapter({ id: 'non-writable' });
+    for (const [key, value] of Object.entries(nonWritableDecls)) {
+      Object.defineProperty(nonWritable, key, {
+        value,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+    }
+
+    // 3. Mutable adapter with retained external nested references
+    const mutableDecls = makeMutableDeclarations();
+    const mutableAdapter = {
+      ...createMinimalValidAdapter({ id: 'mutable' }),
+      ...mutableDecls,
+    };
+
+    // 4. Already deeply frozen adapter (stock Codex)
+    const deepFrozen = Object.freeze(createCodexProvider());
+
+    const registry = new ProviderRegistry({ defaultProvider: 'shallow-frozen' });
+    for (const adapter of [shallowFrozen, nonWritable, mutableAdapter, deepFrozen]) {
+      registry.register(adapter);
+    }
+
+    // Retained nested references must be frozen and incapable of altering validated metadata.
+    for (const [label, decls, adapter] of [
+      ['shallow-frozen', shallowDecls, shallowFrozen],
+      ['non-writable', nonWritableDecls, nonWritable],
+      ['mutable', mutableDecls, mutableAdapter],
+    ]) {
+      if (label !== 'mutable') {
+        assert.throws(() => {
+          decls.operations.resume.identity.requireConfirmation = false;
+        }, TypeError, `${label} nested identity must be frozen`);
+        assert.throws(() => {
+          decls.operations.ask.enforcedReadOnly = false;
+        }, TypeError, `${label} nested operation must be frozen`);
+        assert.throws(() => {
+          decls.operations.resume.identity.evidenceEvents.push('tampered');
+        }, TypeError, `${label} evidenceEvents must be frozen`);
+        assert.throws(() => {
+          decls.nativeLinks.schemes.push('evil');
+        }, TypeError, `${label} nativeLinks.schemes must be frozen`);
+        assert.throws(() => {
+          decls.capabilities.ask = false;
+        }, TypeError, `${label} capabilities must be frozen`);
+        assert.throws(() => {
+          decls.configuredDefaults.profile = 'hijacked';
+        }, TypeError, `${label} configuredDefaults must be frozen`);
+      } else {
+        // Mutable adapter replaced properties with frozen clones; mutating the detached pre-registration
+        // object must not affect registered discovery or operation descriptors.
+        decls.operations.resume.identity.requireConfirmation = false;
+        decls.operations.ask.enforcedReadOnly = false;
+        decls.nativeLinks.schemes.push('evil');
+        decls.capabilities.ask = false;
+        decls.configuredDefaults.profile = 'hijacked';
+      }
+
+      assert.equal(resolveOperationDescriptor(adapter, 'resume').opDesc.identity.requireConfirmation, true);
+      assert.equal(deriveContinuityContract(adapter).enforcedReadOnly, true);
+      assert.deepEqual(deriveContinuityContract(adapter).nativeLinks.schemes, ['synth']);
+    }
+
+    const detected = await registry.detectAll();
+    for (const id of ['shallow-frozen', 'non-writable', 'mutable']) {
+      const entry = detected.find((item) => item.id === id);
+      assert.equal(entry.capabilities.ask, true);
+      assert.equal(entry.continuity.enforcedReadOnly, true);
+      assert.equal(entry.continuity.authoritativeContinuation, true);
+      assert.deepEqual(entry.continuity.nativeLinks.schemes, ['synth']);
+      assert.deepEqual(entry.configuredDefaults, {
+        model: 'cfg-model',
+        reasoningEffort: 'low',
+        profile: 'team',
+      });
+    }
+  });
 });
 
 describe('Codex session reference parsing & effective route resolution', () => {
@@ -1363,51 +1464,79 @@ describe('Codex session reference parsing & effective route resolution', () => {
       'extraConfig.model_reasoning_effort must not be duplicated',
     );
 
-    // Every builder attaches route with exact operation precedence
+    // Every builder attaches route with exact operation precedence and emits at most one
+    // effective model_reasoning_effort CLI flag agreeing with route.reasoningEffort.
     const base = { cwd: '/workspace/example', prompt: 'Inspect' };
-    assert.deepEqual(configured.buildAskInvocation(base).route, {
+    const effortArgsOf = (inv) => inv.args.filter((a) => a.startsWith('model_reasoning_effort='));
+
+    const askDefault = configured.buildAskInvocation(base);
+    assert.deepEqual(askDefault.route, {
       model: 'default-model',
       reasoningEffort: 'medium',
       profile: 'fast',
     });
-    assert.deepEqual(
-      configured.buildResumeInvocation({ ...base, sessionId: lowerUuid, model: 'call-model' }).route,
-      {
-        model: 'call-model',
-        reasoningEffort: 'medium',
-        profile: 'fast',
-      },
-    );
-    assert.deepEqual(configured.buildReviewInvocation({ cwd: base.cwd }).route, {
+    assert.deepEqual(effortArgsOf(askDefault), ['model_reasoning_effort="medium"']);
+
+    const resumeOverrideModel = configured.buildResumeInvocation({
+      ...base,
+      sessionId: lowerUuid,
+      model: 'call-model',
+    });
+    assert.deepEqual(resumeOverrideModel.route, {
+      model: 'call-model',
+      reasoningEffort: 'medium',
+      profile: 'fast',
+    });
+    assert.deepEqual(effortArgsOf(resumeOverrideModel), ['model_reasoning_effort="medium"']);
+
+    const reviewInv = configured.buildReviewInvocation({ cwd: base.cwd });
+    assert.deepEqual(reviewInv.route, {
       model: 'review-only-model',
       reasoningEffort: 'medium',
       profile: 'fast',
     });
-    assert.deepEqual(
-      configured.buildWorktreeEditInvocation({
-        ...base,
-        worktreeVerified: true,
-        reasoningEffort: 'xhigh',
-      }).route,
-      {
-        model: 'default-model',
-        reasoningEffort: 'xhigh',
-        profile: 'fast',
-      },
-    );
-    assert.deepEqual(
-      configured.buildWorktreeResumeInvocation({
-        ...base,
-        sessionId: lowerUuid,
-        worktreeVerified: true,
-        profile: 'deep',
-      }).route,
-      {
-        model: 'default-model',
-        reasoningEffort: 'medium',
-        profile: 'deep',
-      },
-    );
+    assert.deepEqual(effortArgsOf(reviewInv), ['model_reasoning_effort="medium"']);
+
+    const editOverrideEffort = configured.buildWorktreeEditInvocation({
+      ...base,
+      worktreeVerified: true,
+      reasoningEffort: 'xhigh',
+    });
+    assert.deepEqual(editOverrideEffort.route, {
+      model: 'default-model',
+      reasoningEffort: 'xhigh',
+      profile: 'fast',
+    });
+    assert.deepEqual(effortArgsOf(editOverrideEffort), ['model_reasoning_effort="xhigh"']);
+
+    const editResumeInv = configured.buildWorktreeResumeInvocation({
+      ...base,
+      sessionId: lowerUuid,
+      worktreeVerified: true,
+      profile: 'deep',
+    });
+    assert.deepEqual(editResumeInv.route, {
+      model: 'default-model',
+      reasoningEffort: 'medium',
+      profile: 'deep',
+    });
+    assert.deepEqual(effortArgsOf(editResumeInv), ['model_reasoning_effort="medium"']);
+
+    // No configured effort leaves CLI free to inherit native default.
+    const stockProvider = createCodexProvider();
+    const stockAsk = stockProvider.buildAskInvocation(base);
+    assert.deepEqual(stockAsk.route, { model: null, reasoningEffort: null, profile: null });
+    assert.deepEqual(effortArgsOf(stockAsk), []);
+
+    // Explicit effort overrides conflicting extraConfig.model_reasoning_effort even without configured default.
+    const explicitVsExtra = stockProvider.buildAskInvocation({
+      ...base,
+      reasoningEffort: 'xhigh',
+      extraConfig: { model_reasoning_effort: 'low', model_verbosity: 'low' },
+    });
+    assert.equal(explicitVsExtra.route.reasoningEffort, 'xhigh');
+    assert.deepEqual(effortArgsOf(explicitVsExtra), ['model_reasoning_effort="xhigh"']);
+    assert.ok(explicitVsExtra.args.includes('model_verbosity="low"'));
 
     // Rejects whitespace-only, control-char, and non-string route parameters
     for (const key of ['model', 'reasoningEffort', 'profile']) {

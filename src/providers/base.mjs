@@ -98,6 +98,21 @@ const URI_TEMPLATE_RE =
   /^[a-z][a-z0-9+.-]*:\/\/[^/?#@\s{}]+(?:\/[^/?#@\s{}]+)*\/\{sessionId\}(?:\/[^/?#@\s{}]+)*$/;
 const CONFIGURED_DEFAULT_KEYS = Object.freeze(['model', 'reasoningEffort', 'profile']);
 const ROUND_TRIP_SAMPLE_UUID = '00000000-0000-4000-8000-000000000001';
+const VALIDATED_DECLARATIONS = new WeakMap();
+
+export function getValidatedDeclarations(adapter) {
+  if (!adapter || typeof adapter !== 'object') return null;
+  return VALIDATED_DECLARATIONS.get(adapter) ?? null;
+}
+
+function deepFreezeInPlace(value, seen = new WeakSet()) {
+  if (value === null || typeof value !== 'object' || seen.has(value)) return value;
+  seen.add(value);
+  for (const prop of Object.values(value)) {
+    deepFreezeInPlace(prop, seen);
+  }
+  return Object.freeze(value);
+}
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -274,7 +289,11 @@ export function normalizeConfiguredDefaults(defaults) {
  * Undeclared adapters conservatively report all guarantees as false.
  */
 export function deriveContinuityContract(adapter) {
-  if (!adapter?.operations) {
+  const validated = getValidatedDeclarations(adapter);
+  const ops = validated ? validated.operations : adapter?.operations;
+  const links = validated ? validated.nativeLinks : adapter?.nativeLinks;
+
+  if (!ops) {
     return {
       enforcedReadOnly: false,
       resumableById: false,
@@ -289,8 +308,6 @@ export function deriveContinuityContract(adapter) {
     };
   }
 
-  const ops = adapter.operations;
-  const links = adapter.nativeLinks;
   const generate = Boolean(links?.generate);
 
   return {
@@ -343,10 +360,9 @@ export function resolveOperationDescriptor(adapter, actionOrCapKey) {
   const capKey = Object.hasOwn(ACTION_TO_CAPABILITY, actionOrCapKey)
     ? ACTION_TO_CAPABILITY[actionOrCapKey]
     : actionOrCapKey;
-  const opDesc =
-    adapter?.operations && Object.hasOwn(adapter.operations, capKey)
-      ? adapter.operations[capKey]
-      : null;
+  const validated = getValidatedDeclarations(adapter);
+  const ops = validated ? validated.operations : adapter?.operations;
+  const opDesc = ops && Object.hasOwn(ops, capKey) ? ops[capKey] : null;
   return { capKey, opDesc };
 }
 
@@ -467,17 +483,11 @@ function validateAndFreezeOperations(adapter) {
       comparison: idSpec.comparison,
       resumable: idSpec.resumable,
     });
-    if (Object.isFrozen(op)) {
-      if (!Object.isFrozen(idSpec)) Object.freeze(idSpec);
-      if (!Object.isFrozen(idSpec.evidenceEvents)) Object.freeze(idSpec.evidenceEvents);
-      frozenOps[key] = op;
-    } else {
-      frozenOps[key] = Object.freeze({
-        supported: op.supported,
-        enforcedReadOnly: op.enforcedReadOnly,
-        identity: frozenIdentity,
-      });
-    }
+    frozenOps[key] = Object.freeze({
+      supported: op.supported,
+      enforcedReadOnly: op.enforcedReadOnly,
+      identity: frozenIdentity,
+    });
   }
 
   Object.freeze(frozenOps);
@@ -485,10 +495,11 @@ function validateAndFreezeOperations(adapter) {
     const desc = Object.getOwnPropertyDescriptor(adapter, 'operations');
     if (desc?.writable) {
       adapter.operations = frozenOps;
-    } else {
-      Object.freeze(operations);
+      return frozenOps;
     }
   }
+  deepFreezeInPlace(operations);
+  return frozenOps;
 }
 
 function validateAndFreezeNativeLinks(adapter) {
@@ -589,11 +600,11 @@ function validateAndFreezeNativeLinks(adapter) {
     const desc = Object.getOwnPropertyDescriptor(adapter, 'nativeLinks');
     if (desc?.writable) {
       adapter.nativeLinks = frozenLinks;
-    } else {
-      Object.freeze(links.schemes);
-      Object.freeze(links);
+      return frozenLinks;
     }
   }
+  deepFreezeInPlace(links);
+  return frozenLinks;
 }
 
 export function assertProviderAdapter(adapter) {
@@ -687,23 +698,55 @@ export function assertProviderAdapter(adapter) {
     );
   }
 
+  const frozenCapabilities = Object.freeze({
+    ask: adapter.capabilities.ask,
+    resume: adapter.capabilities.resume,
+    review: adapter.capabilities.review,
+    worktreeEdit: adapter.capabilities.worktreeEdit,
+    worktreeResume: adapter.capabilities.worktreeResume,
+  });
+  if (!Object.isFrozen(adapter)) {
+    const capDesc = Object.getOwnPropertyDescriptor(adapter, 'capabilities');
+    if (capDesc?.writable) {
+      adapter.capabilities = frozenCapabilities;
+    } else {
+      deepFreezeInPlace(adapter.capabilities);
+    }
+  } else {
+    deepFreezeInPlace(adapter.capabilities);
+  }
+
+  let validatedOperations = null;
   if (adapter.operations !== undefined) {
-    validateAndFreezeOperations(adapter);
+    validatedOperations = validateAndFreezeOperations(adapter);
   }
+  let validatedNativeLinks = null;
   if (adapter.nativeLinks !== undefined) {
-    validateAndFreezeNativeLinks(adapter);
+    validatedNativeLinks = validateAndFreezeNativeLinks(adapter);
   }
+  const validatedConfiguredDefaults = normalizeConfiguredDefaults(adapter.configuredDefaults);
   if (adapter.configuredDefaults !== undefined) {
-    const normalizedDefaults = normalizeConfiguredDefaults(adapter.configuredDefaults);
     if (!Object.isFrozen(adapter)) {
       const desc = Object.getOwnPropertyDescriptor(adapter, 'configuredDefaults');
       if (desc?.writable) {
-        adapter.configuredDefaults = normalizedDefaults;
+        adapter.configuredDefaults = validatedConfiguredDefaults;
       } else {
-        Object.freeze(adapter.configuredDefaults);
+        deepFreezeInPlace(adapter.configuredDefaults);
       }
+    } else {
+      deepFreezeInPlace(adapter.configuredDefaults);
     }
   }
+
+  VALIDATED_DECLARATIONS.set(
+    adapter,
+    Object.freeze({
+      capabilities: frozenCapabilities,
+      operations: validatedOperations,
+      nativeLinks: validatedNativeLinks,
+      configuredDefaults: validatedConfiguredDefaults,
+    }),
+  );
 
   return adapter;
 }

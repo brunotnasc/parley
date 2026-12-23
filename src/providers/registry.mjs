@@ -1,6 +1,7 @@
 import {
   assertProviderAdapter,
   deriveContinuityContract,
+  getValidatedDeclarations,
   normalizeConfiguredDefaults,
 } from './base.mjs';
 
@@ -61,14 +62,19 @@ export class ProviderRegistry {
     const adapters = this.list();
     return Promise.all(
       adapters.map(async (adapter) => {
+        const validated = getValidatedDeclarations(adapter);
         const declaredMeta = {
           id: adapter.id,
           displayName: adapter.displayName ?? adapter.id,
           defaultVendor: adapter.defaultVendor ?? null,
           isDefault: adapter.id === this.#defaultProviderId,
-          capabilities: { ...adapter.capabilities },
+          capabilities: { ...(validated ? validated.capabilities : adapter.capabilities) },
           continuity: deriveContinuityContract(adapter),
-          configuredDefaults: { ...normalizeConfiguredDefaults(adapter.configuredDefaults) },
+          configuredDefaults: {
+            ...(validated
+              ? validated.configuredDefaults
+              : normalizeConfiguredDefaults(adapter.configuredDefaults)),
+          },
         };
 
         const failClosed = (error) => ({

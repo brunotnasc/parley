@@ -1060,6 +1060,8 @@ async function startIdentityTurn({
     ...options,
   });
   return {
+    jobs,
+    jobId,
     observed,
     get invalid() { return invalid; },
     get cleaned() { return cleaned; },
@@ -1319,4 +1321,62 @@ describe('JobManager authoritative session evidence', () => {
       assert.equal(turn.cleaned, 1);
     });
   }
+
+  it('exposes effective route on completed snapshots and under diagnostics=true across running, failed, and cancelled states', async () => {
+    const expectedRoute = { model: 'sample', reasoningEffort: null, profile: 'example' };
+
+    // 1. Running -> Completed
+    const okTurn = await startIdentityTurn();
+    assert.equal((await okTurn.jobs.getStatus(okTurn.jobId)).route, undefined);
+    assert.equal((await okTurn.jobs.getStatus(okTurn.jobId, { diagnostics: false })).route, undefined);
+    assert.deepEqual(
+      (await okTurn.jobs.getStatus(okTurn.jobId, { diagnostics: true })).route,
+      expectedRoute,
+    );
+
+    okTurn.emit('A');
+    const completed = await okTurn.finish();
+    assert.equal(completed.status, 'completed');
+    assert.deepEqual(completed.route, expectedRoute);
+    assert.deepEqual(
+      (await okTurn.jobs.getStatus(okTurn.jobId, { diagnostics: false })).route,
+      expectedRoute,
+    );
+    assert.deepEqual(
+      (await okTurn.jobs.getStatus(okTurn.jobId, { diagnostics: true })).route,
+      expectedRoute,
+    );
+
+    // 2. Failed
+    const failTurn = await startIdentityTurn({
+      parsed: { ok: false, error: 'boom' },
+    });
+    const failed = await failTurn.finish({ exitCode: 1 });
+    assert.equal(failed.status, 'failed');
+    assert.equal(failed.route, undefined);
+    assert.equal((await failTurn.jobs.getStatus(failTurn.jobId)).route, undefined);
+    assert.equal(
+      (await failTurn.jobs.getStatus(failTurn.jobId, { diagnostics: false })).route,
+      undefined,
+    );
+    assert.deepEqual(
+      (await failTurn.jobs.getStatus(failTurn.jobId, { diagnostics: true })).route,
+      expectedRoute,
+    );
+
+    // 3. Cancelled
+    const cancelTurn = await startIdentityTurn();
+    const cancelledCompact = await cancelTurn.cancel();
+    assert.equal(cancelledCompact.status, 'cancelled');
+    assert.equal(cancelledCompact.route, undefined);
+    assert.equal((await cancelTurn.jobs.getStatus(cancelTurn.jobId)).route, undefined);
+    assert.equal(
+      (await cancelTurn.jobs.getStatus(cancelTurn.jobId, { diagnostics: false })).route,
+      undefined,
+    );
+    assert.deepEqual(
+      (await cancelTurn.jobs.getStatus(cancelTurn.jobId, { diagnostics: true })).route,
+      expectedRoute,
+    );
+  });
 });

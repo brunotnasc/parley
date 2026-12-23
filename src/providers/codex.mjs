@@ -212,7 +212,15 @@ function appendModelAndConfigFlags(args, resolvedInputs) {
   if (resolvedInputs.flagEffort !== null) {
     args.push('-c', `model_reasoning_effort=${formatTomlValue(resolvedInputs.flagEffort)}`);
   }
-  appendConfigArgs(args, resolvedInputs.mergedExtra);
+  const extraEntries =
+    resolvedInputs.flagEffort !== null
+      ? Object.fromEntries(
+          Object.entries(resolvedInputs.mergedExtra).filter(
+            ([key]) => key !== 'model_reasoning_effort',
+          ),
+        )
+      : resolvedInputs.mergedExtra;
+  appendConfigArgs(args, extraEntries);
 }
 
 function appendProfileFlag(args, resolvedInputs) {

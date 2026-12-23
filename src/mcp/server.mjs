@@ -4,6 +4,7 @@ import os from 'node:os';
 import {
   GENERIC_URI_SCHEME_RE,
   PRE_JOB_ERROR_CODES,
+  getValidatedDeclarations,
   hasControlChars,
   stripOuterAsciiSpaces,
 } from '../providers/base.mjs';
@@ -283,7 +284,13 @@ export function createParleyTools({
       throw invalidSessionReference('`sessionId` must be non-empty with only ASCII spaces as padding.');
     }
     const scheme = GENERIC_URI_SCHEME_RE.exec(stripped)?.[1].toLowerCase();
-    if (scheme && registry.list().some((adapter) => adapter.nativeLinks?.schemes.includes(scheme))) {
+    if (
+      scheme &&
+      registry.list().some((adapter) => {
+        const links = getValidatedDeclarations(adapter)?.nativeLinks ?? adapter.nativeLinks;
+        return links?.schemes.includes(scheme);
+      })
+    ) {
       throw new ParleyToolError(`Session URI scheme "${scheme}" conflicts with provider "${provider.id}".`, {
         errorCode: PRE_JOB_ERROR_CODES.SESSION_PROVIDER_CONFLICT,
       });
