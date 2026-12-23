@@ -1,8 +1,89 @@
 import { resolveCommand, runCommandSimple } from '../utils/exec.mjs';
+import {
+  FAILURE_CODES,
+  GENERIC_URI_SCHEME_RE,
+  PRE_JOB_ERROR_CODES,
+  classifyCommonFailureLine,
+  createFailureEvidenceTracker,
+  deriveCapabilitiesFromOperations,
+  hasControlChars,
+  stripOuterAsciiSpaces,
+} from './base.mjs';
 
 const SAFE_CONFIG_KEY_RE = /^[A-Za-z0-9_.-]+$/;
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const CANONICAL_UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const CODEX_URI_PREFIX_RE = /^codex:/i;
+const CODEX_THREAD_URI_RE =
+  /^codex:\/\/threads\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/;
+const CODEX_ACTIVE_WRITER_RE = /already has an active writer/i;
+const MAX_OBSERVED_SESSION_IDS = 5;
+const THREAD_STARTED_EVENTS = Object.freeze(['thread.started']);
+
+export const CODEX_OPERATIONS = Object.freeze({
+  ask: Object.freeze({
+    supported: true,
+    enforcedReadOnly: true,
+    identity: Object.freeze({
+      semantics: 'creates',
+      evidenceEvents: THREAD_STARTED_EVENTS,
+      requireConfirmation: true,
+      comparison: 'provider-normalized',
+      resumable: true,
+    }),
+  }),
+  resume: Object.freeze({
+    supported: true,
+    enforcedReadOnly: true,
+    identity: Object.freeze({
+      semantics: 'continues',
+      evidenceEvents: THREAD_STARTED_EVENTS,
+      requireConfirmation: true,
+      comparison: 'provider-normalized',
+      resumable: true,
+    }),
+  }),
+  review: Object.freeze({
+    supported: true,
+    enforcedReadOnly: true,
+    identity: Object.freeze({
+      semantics: 'creates',
+      evidenceEvents: THREAD_STARTED_EVENTS,
+      requireConfirmation: false,
+      comparison: 'provider-normalized',
+      resumable: false,
+    }),
+  }),
+  worktreeEdit: Object.freeze({
+    supported: true,
+    enforcedReadOnly: false,
+    identity: Object.freeze({
+      semantics: 'creates',
+      evidenceEvents: THREAD_STARTED_EVENTS,
+      requireConfirmation: true,
+      comparison: 'provider-normalized',
+      resumable: true,
+    }),
+  }),
+  worktreeResume: Object.freeze({
+    supported: true,
+    enforcedReadOnly: false,
+    identity: Object.freeze({
+      semantics: 'continues',
+      evidenceEvents: THREAD_STARTED_EVENTS,
+      requireConfirmation: true,
+      comparison: 'provider-normalized',
+      resumable: true,
+    }),
+  }),
+});
+
+export const CODEX_NATIVE_LINKS = Object.freeze({
+  schemes: Object.freeze(['codex']),
+  acceptReadOnly: true,
+  generate: true,
+  uriTemplate: 'codex://threads/{sessionId}',
+});
+
 const PROTECTED_POLICY_PREFIXES = Object.freeze([
   'sandbox_mode',
   'sandbox_permissions',
@@ -47,32 +128,104 @@ function appendConfigArgs(args, entries) {
   }
 }
 
-function appendModelAndConfigFlags(args, opts, defaults) {
-  const model = opts.model ?? defaults.model;
-  if (model !== null && model !== undefined && String(model).trim() !== '') {
-    args.push('-m', String(model).trim());
+function validateOptionalRouteString(value, key) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') {
+    throw new Error(`Codex parameter "${key}" must be a string.`);
   }
-
-  const reasoningEffort = opts.reasoningEffort ?? defaults.reasoningEffort;
-  if (
-    reasoningEffort !== null &&
-    reasoningEffort !== undefined &&
-    String(reasoningEffort).trim() !== ''
-  ) {
-    args.push('-c', `model_reasoning_effort=${formatTomlValue(String(reasoningEffort).trim())}`);
+  if (hasControlChars(value)) {
+    throw new Error(`Codex parameter "${key}" must not contain control characters.`);
   }
-
-  const mergedExtra = {
-    ...(defaults.extraConfig ?? {}),
-    ...(opts.extraConfig ?? {}),
-  };
-  appendConfigArgs(args, mergedExtra);
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    throw new Error(`Codex parameter "${key}" must not be whitespace-only.`);
+  }
+  return trimmed;
 }
 
-function appendProfileFlag(args, opts, defaults) {
-  const profile = opts.profile ?? defaults.profile;
-  if (profile !== null && profile !== undefined && String(profile).trim() !== '') {
-    args.push('-p', String(profile).trim());
+function extractExtraConfigRouteString(value) {
+  if (typeof value !== 'string') return null;
+  if (hasControlChars(value)) return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function resolveCodexInvocationInputs(opts = {}, defaults = {}, { operation = 'ask' } = {}) {
+  const optModel = validateOptionalRouteString(opts?.model, 'model');
+  const defaultModel = validateOptionalRouteString(defaults?.model, 'model');
+  const flagModel = optModel ?? defaultModel;
+
+  const optEffort = validateOptionalRouteString(opts?.reasoningEffort, 'reasoningEffort');
+  const defaultEffort = validateOptionalRouteString(defaults?.reasoningEffort, 'reasoningEffort');
+  const flagEffort = optEffort ?? defaultEffort;
+
+  const optProfile = validateOptionalRouteString(opts?.profile, 'profile');
+  const defaultProfile = validateOptionalRouteString(defaults?.profile, 'profile');
+  const flagProfile = optProfile ?? defaultProfile;
+
+  const mergedExtra = {
+    ...(defaults?.extraConfig ?? {}),
+    ...(opts?.extraConfig ?? {}),
+  };
+
+  let configModel = null;
+  let reviewModel = null;
+  let configEffort = null;
+  for (const [key, value] of Object.entries(mergedExtra)) {
+    if (value === undefined || value === null) continue;
+    if (key === 'model') {
+      configModel = extractExtraConfigRouteString(value);
+    } else if (key === 'review_model') {
+      reviewModel = extractExtraConfigRouteString(value);
+    } else if (key === 'model_reasoning_effort') {
+      configEffort = extractExtraConfigRouteString(value);
+    }
+  }
+
+  const route = {
+    model: (operation === 'review' ? reviewModel : null) ?? flagModel ?? configModel ?? null,
+    reasoningEffort: flagEffort ?? configEffort ?? null,
+    profile: flagProfile ?? null,
+  };
+
+  return {
+    flagModel,
+    flagEffort,
+    flagProfile,
+    mergedExtra,
+    route,
+  };
+}
+
+/**
+ * Resolves the effective Parley-configured/selected Codex route using the same
+ * validation and flag precedence as CLI invocation construction.
+ */
+export function resolveCodexRoute(opts = {}, defaults = {}, { operation = 'ask' } = {}) {
+  return resolveCodexInvocationInputs(opts, defaults, { operation }).route;
+}
+
+function appendModelAndConfigFlags(args, resolvedInputs) {
+  if (resolvedInputs.flagModel !== null) {
+    args.push('-m', resolvedInputs.flagModel);
+  }
+  if (resolvedInputs.flagEffort !== null) {
+    args.push('-c', `model_reasoning_effort=${formatTomlValue(resolvedInputs.flagEffort)}`);
+  }
+  const extraEntries =
+    resolvedInputs.flagEffort !== null
+      ? Object.fromEntries(
+          Object.entries(resolvedInputs.mergedExtra).filter(
+            ([key]) => key !== 'model_reasoning_effort',
+          ),
+        )
+      : resolvedInputs.mergedExtra;
+  appendConfigArgs(args, extraEntries);
+}
+
+function appendProfileFlag(args, resolvedInputs) {
+  if (resolvedInputs.flagProfile !== null) {
+    args.push('-p', resolvedInputs.flagProfile);
   }
 }
 
@@ -84,14 +237,106 @@ function assertNonEmptyString(value, fieldName) {
 
 function assertSafeSessionId(value) {
   assertNonEmptyString(value, 'sessionId');
-  if (CONTROL_CHAR_RE.test(value)) {
+  if (hasControlChars(value)) {
     throw new Error('`sessionId` must not contain control characters.');
   }
-  const trimmed = value.trim();
+  const trimmed = stripOuterAsciiSpaces(value);
+  if (trimmed.length === 0) {
+    throw new Error('`sessionId` must be a non-empty string.');
+  }
   if (trimmed.startsWith('-')) {
     throw new Error('`sessionId` must not start with "-".');
   }
   return trimmed;
+}
+
+function createRefError(message, errorCode) {
+  const err = new Error(message);
+  err.errorCode = errorCode;
+  return err;
+}
+
+/**
+ * Parses and validates a Codex session reference (canonical UUID or read-only
+ * `codex://threads/<uuid>` URI) synchronously before reservation acquisition.
+ */
+export function parseCodexSessionReference(rawSessionId, options = {}) {
+  const operation = options?.operation ?? 'resume';
+  if (typeof rawSessionId !== 'string') {
+    throw createRefError(
+      '`sessionId` must be a non-empty string.',
+      PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+    );
+  }
+  if (hasControlChars(rawSessionId)) {
+    throw createRefError(
+      '`sessionId` must not contain control characters.',
+      PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+    );
+  }
+  const stripped = stripOuterAsciiSpaces(rawSessionId);
+  if (stripped.length === 0) {
+    throw createRefError(
+      '`sessionId` must be a non-empty string.',
+      PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+    );
+  }
+
+  if (CODEX_URI_PREFIX_RE.test(stripped)) {
+    if (operation !== 'resume') {
+      throw createRefError(
+        'Native Codex thread URIs are only accepted on read-only parley_resume; pass the bare canonical UUID instead.',
+        PRE_JOB_ERROR_CODES.SESSION_URI_NOT_ALLOWED,
+      );
+    }
+    if (!stripped.startsWith('codex://threads/')) {
+      throw createRefError(
+        'Invalid Codex thread URI. Expected exact lowercase format "codex://threads/<uuid>".',
+        PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+      );
+    }
+    const match = CODEX_THREAD_URI_RE.exec(stripped);
+    if (!match) {
+      throw createRefError(
+        'Invalid Codex thread URI. Expected exact format "codex://threads/<uuid>" with a canonical UUID.',
+        PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+      );
+    }
+    return { sessionId: match[1], source: 'native-uri' };
+  }
+
+  if (GENERIC_URI_SCHEME_RE.test(stripped)) {
+    throw createRefError(
+      'Session reference uses a URI scheme belonging to a different provider; pass a canonical Codex UUID or codex://threads/<uuid> URI.',
+      PRE_JOB_ERROR_CODES.SESSION_PROVIDER_CONFLICT,
+    );
+  }
+
+  if (stripped.startsWith('-')) {
+    throw createRefError(
+      '`sessionId` must not start with "-".',
+      PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+    );
+  }
+  if (!CANONICAL_UUID_RE.test(stripped)) {
+    throw createRefError(
+      'Codex requires a canonical UUID `sessionId`; bare thread names and non-UUID references are not accepted.',
+      PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+    );
+  }
+
+  return { sessionId: stripped, source: 'id' };
+}
+
+/**
+ * Classifies a single Codex diagnostic line into a structured failure code.
+ */
+export function classifyCodexFailureLine(line) {
+  if (typeof line !== 'string' || line.length === 0) return null;
+  if (CODEX_ACTIVE_WRITER_RE.test(line)) {
+    return FAILURE_CODES.VENDOR_ACTIVE_WRITER;
+  }
+  return classifyCommonFailureLine(line);
 }
 
 export const CODEX_DEFAULT_VENDOR = 'openai';
@@ -282,6 +527,30 @@ export function parseCodexJsonLine(line) {
   }
 }
 
+function summarizeCodexThreadStarted(event) {
+  const threadId = event?.thread_id;
+  if (
+    typeof threadId === 'string' &&
+    threadId.length > 0 &&
+    threadId === stripOuterAsciiSpaces(threadId) &&
+    !hasControlChars(threadId) &&
+    CANONICAL_UUID_RE.test(threadId)
+  ) {
+    return {
+      sessionId: threadId,
+      eventType: 'thread.started',
+      isTerminal: false,
+      identityEvent: true,
+    };
+  }
+  return {
+    eventType: 'thread.started',
+    isTerminal: false,
+    identityEvent: true,
+    sessionIdInvalid: true,
+  };
+}
+
 /**
  * Creates a single-pass incremental parser for `codex exec --json` JSONL output.
  * Calling `pushLine(line)` parses each line once, updates state, and returns a
@@ -289,7 +558,19 @@ export function parseCodexJsonLine(line) {
  */
 export function createCodexOutputParser(options = {}) {
   const maxNonJsonTail = options.maxNonJsonTail ?? 20;
-  let sessionId = null;
+  let authoritativeEventCount = 0;
+  let firstValidSessionId = null;
+  let firstValidKey = null;
+  const observedSessionIds = [];
+  const observedKeys = new Set();
+  let observedTruncated = false;
+  let identityInvalid = false;
+  let identityConflict = false;
+  let hasSeenStructuredJson = false;
+  let provisionalEvidenceTracker = createFailureEvidenceTracker();
+  const evidenceTracker = createFailureEvidenceTracker();
+  const recoverableEvidenceTracker = createFailureEvidenceTracker();
+
   let turnCompleted = false;
   let commandCount = 0;
   let nonJsonLineCount = 0;
@@ -298,6 +579,16 @@ export function createCodexOutputParser(options = {}) {
   const recoverableErrors = [];
   const turnFailedErrors = [];
   const nonJsonTail = [];
+
+  const pushStderrLine = (rawLine) => {
+    if (typeof rawLine !== 'string') return null;
+    const code = classifyCodexFailureLine(rawLine);
+    if (code) {
+      evidenceTracker.record('stderr', code, rawLine);
+      return code;
+    }
+    return null;
+  };
 
   return {
     pushLine(rawLine) {
@@ -311,16 +602,46 @@ export function createCodexOutputParser(options = {}) {
           nonJsonTail.shift();
         }
         nonJsonTail.push(line);
+        if (!hasSeenStructuredJson && provisionalEvidenceTracker) {
+          const code = classifyCodexFailureLine(line);
+          if (code) {
+            provisionalEvidenceTracker.record('stdout', code, line);
+          }
+        }
         return null;
       }
 
+      if (!hasSeenStructuredJson) {
+        hasSeenStructuredJson = true;
+        provisionalEvidenceTracker = null;
+      }
+
       switch (event.type) {
-        case 'thread.started':
-          if (typeof event.thread_id === 'string' && event.thread_id.length > 0) {
-            sessionId = event.thread_id;
-            return { sessionId, eventType: event.type, isTerminal: false };
+        case 'thread.started': {
+          authoritativeEventCount += 1;
+          const summary = summarizeCodexThreadStarted(event);
+          if (summary.sessionIdInvalid) {
+            identityInvalid = true;
+            return summary;
           }
-          return { eventType: event.type, isTerminal: false };
+          const emittedId = summary.sessionId;
+          const key = emittedId.toLowerCase();
+          if (firstValidKey === null) {
+            firstValidKey = key;
+            firstValidSessionId = emittedId;
+          } else if (key !== firstValidKey) {
+            identityConflict = true;
+          }
+          if (!observedKeys.has(key)) {
+            if (observedSessionIds.length < MAX_OBSERVED_SESSION_IDS) {
+              observedKeys.add(key);
+              observedSessionIds.push(emittedId);
+            } else {
+              observedTruncated = true;
+            }
+          }
+          return summary;
+        }
 
         case 'item.completed': {
           const item = event.item;
@@ -349,12 +670,20 @@ export function createCodexOutputParser(options = {}) {
             event.error?.message ??
             (typeof event.message === 'string' ? event.message : 'Codex turn failed.');
           turnFailedErrors.push(msg);
+          const code = classifyCodexFailureLine(msg);
+          if (code) {
+            evidenceTracker.record('stdout', code, msg);
+          }
           return { eventType: event.type, isTerminal: true };
         }
 
         case 'error':
           if (typeof event.message === 'string' && event.message.length > 0) {
             recoverableErrors.push(event.message);
+            const code = classifyCodexFailureLine(event.message);
+            if (code) {
+              recoverableEvidenceTracker.record('stdout', code, event.message);
+            }
           }
           return { eventType: event.type, isTerminal: false };
 
@@ -363,7 +692,17 @@ export function createCodexOutputParser(options = {}) {
       }
     },
 
+    pushStderrLine,
+
     finalize(stderr = '', exitCode = 0) {
+      if (typeof stderr === 'string' && stderr.length > 0) {
+        for (const line of stderr.split(/\r?\n/)) {
+          if (line.length > 0) {
+            pushStderrLine(line);
+          }
+        }
+      }
+
       const response = messages.join('\n\n').trim();
       const uniqueTurnFailed = [...new Set(turnFailedErrors)];
       const uniqueRecoverable = [...new Set(recoverableErrors)];
@@ -384,9 +723,30 @@ export function createCodexOutputParser(options = {}) {
 
       let error = null;
       if (!ok) {
+        for (const entry of recoverableEvidenceTracker.getEvidence()) {
+          evidenceTracker.record(entry.source, entry.code, entry.line);
+        }
+        if (!hasSeenStructuredJson && provisionalEvidenceTracker) {
+          for (const entry of provisionalEvidenceTracker.getEvidence()) {
+            evidenceTracker.record(entry.source, entry.code, entry.line);
+          }
+        }
+
         const failureMessages = [...new Set([...uniqueTurnFailed, ...uniqueRecoverable])];
         if (failureMessages.length > 0) {
           error = failureMessages.join(' | ');
+          const detectedCode = evidenceTracker.getFailureCode();
+          if (
+            detectedCode === FAILURE_CODES.VENDOR_ACTIVE_WRITER &&
+            classifyCodexFailureLine(error) !== FAILURE_CODES.VENDOR_ACTIVE_WRITER
+          ) {
+            error = `${error} (Codex reported an active writer lock on this thread.)`;
+          } else if (
+            detectedCode === FAILURE_CODES.SQLITE_BUSY &&
+            !classifyCodexFailureLine(error)
+          ) {
+            error = `${error} (Codex reported SQLite lock contention.)`;
+          }
         } else if (stderrTrimmed.length > 0) {
           error = stderrTrimmed;
         } else if (nonJsonTail.length > 0) {
@@ -400,7 +760,7 @@ export function createCodexOutputParser(options = {}) {
 
       return {
         ok,
-        sessionId,
+        sessionId: !identityInvalid && !identityConflict ? firstValidSessionId : null,
         response,
         messages,
         warnings,
@@ -409,6 +769,17 @@ export function createCodexOutputParser(options = {}) {
           commandCount,
           turnCompleted,
           nonJsonLineCount,
+        },
+        failureCode: ok ? null : (evidenceTracker.getFailureCode() ?? FAILURE_CODES.UNKNOWN),
+        failureEvidence: ok ? [] : evidenceTracker.getEvidence(),
+        identityEvidence: {
+          authoritative: true,
+          eventCount: authoritativeEventCount,
+          firstValidSessionId,
+          observedSessionIds: [...observedSessionIds],
+          ...(observedTruncated ? { observedTruncated: true } : {}),
+          invalid: identityInvalid,
+          conflict: identityConflict,
         },
       };
     },
@@ -421,9 +792,15 @@ export function createCodexOutputParser(options = {}) {
  */
 export function parseCodexOutput(stdout = '', stderr = '', exitCode = 0) {
   const parser = createCodexOutputParser();
-  const lines = String(stdout).split(/\r?\n/);
+  const lines = String(stdout ?? '').split(/\r?\n/);
   for (const line of lines) {
     parser.pushLine(line);
+  }
+  const stderrLines = String(stderr ?? '').split(/\r?\n/);
+  for (const line of stderrLines) {
+    if (line.length > 0) {
+      parser.pushStderrLine(line);
+    }
   }
   return parser.finalize(stderr, exitCode);
 }
@@ -441,18 +818,16 @@ export function createCodexProvider(providerConfig = {}) {
     extraConfig: providerConfig.extraConfig ?? {},
   };
   const configuredDefaultVendor = buildCodexAttribution({}, defaults).expectedVendor;
+  const configuredDefaults = Object.freeze(resolveCodexRoute({}, defaults, { operation: 'ask' }));
 
   return {
     id: 'codex',
     displayName: 'OpenAI Codex CLI',
     defaultVendor: configuredDefaultVendor,
-    capabilities: Object.freeze({
-      ask: true,
-      resume: true,
-      review: true,
-      worktreeEdit: true,
-      worktreeResume: true,
-    }),
+    operations: CODEX_OPERATIONS,
+    capabilities: deriveCapabilitiesFromOperations(CODEX_OPERATIONS),
+    nativeLinks: CODEX_NATIVE_LINKS,
+    configuredDefaults,
 
     async detect(options = {}) {
       const env = options.env ?? process.env;
@@ -527,6 +902,7 @@ export function createCodexProvider(providerConfig = {}) {
     buildAskInvocation(opts) {
       assertNonEmptyString(opts?.prompt, 'prompt');
       assertNonEmptyString(opts?.cwd, 'cwd');
+      const resolvedInputs = resolveCodexInvocationInputs(opts, defaults, { operation: 'ask' });
 
       const args = [
         'exec',
@@ -541,8 +917,8 @@ export function createCodexProvider(providerConfig = {}) {
       if (opts.skipGitRepoCheck === true) {
         args.push('--skip-git-repo-check');
       }
-      appendProfileFlag(args, opts, defaults);
-      appendModelAndConfigFlags(args, opts, defaults);
+      appendProfileFlag(args, resolvedInputs);
+      appendModelAndConfigFlags(args, resolvedInputs);
       args.push('-');
 
       return {
@@ -553,11 +929,17 @@ export function createCodexProvider(providerConfig = {}) {
         mode: 'read-only',
         requiresGitRepo: false,
         attribution: buildCodexAttribution(opts, defaults),
+        route: resolvedInputs.route,
       };
     },
 
     buildResumeInvocation(opts) {
       const sessionId = assertSafeSessionId(opts?.sessionId);
+      if (!CANONICAL_UUID_RE.test(sessionId)) {
+        throw new Error(
+          'Codex resume requires a bare canonical UUID `sessionId` emitted by Codex.',
+        );
+      }
       assertNonEmptyString(opts?.prompt, 'prompt');
       assertNonEmptyString(opts?.cwd, 'cwd');
 
@@ -567,13 +949,14 @@ export function createCodexProvider(providerConfig = {}) {
         );
       }
 
+      const resolvedInputs = resolveCodexInvocationInputs(opts, defaults, { operation: 'resume' });
       const args = ['exec', '-s', 'read-only', '-C', opts.cwd];
-      appendProfileFlag(args, opts, defaults);
+      appendProfileFlag(args, resolvedInputs);
       args.push('resume', '--json', '-c', 'approval_policy="never"');
       if (opts.skipGitRepoCheck === true) {
         args.push('--skip-git-repo-check');
       }
-      appendModelAndConfigFlags(args, opts, defaults);
+      appendModelAndConfigFlags(args, resolvedInputs);
       args.push('--', sessionId, '-');
 
       return {
@@ -584,6 +967,7 @@ export function createCodexProvider(providerConfig = {}) {
         mode: 'read-only',
         requiresGitRepo: false,
         attribution: buildCodexAttribution(opts, defaults),
+        route: resolvedInputs.route,
       };
     },
 
@@ -608,8 +992,9 @@ export function createCodexProvider(providerConfig = {}) {
         );
       }
 
+      const resolvedInputs = resolveCodexInvocationInputs(opts, defaults, { operation: 'review' });
       const args = ['exec', '-s', 'read-only', '-C', opts.cwd];
-      appendProfileFlag(args, opts, defaults);
+      appendProfileFlag(args, resolvedInputs);
       args.push('review');
 
       let stdinText = null;
@@ -630,7 +1015,7 @@ export function createCodexProvider(providerConfig = {}) {
       }
 
       args.push('--json', '-c', 'approval_policy="never"');
-      appendModelAndConfigFlags(args, opts, defaults);
+      appendModelAndConfigFlags(args, resolvedInputs);
       if (scope === 'custom') {
         args.push('-');
       }
@@ -643,6 +1028,7 @@ export function createCodexProvider(providerConfig = {}) {
         mode: 'read-only',
         requiresGitRepo: true,
         attribution: buildCodexAttribution(opts, defaults, { operation: 'review' }),
+        route: resolvedInputs.route,
       };
     },
 
@@ -655,6 +1041,9 @@ export function createCodexProvider(providerConfig = {}) {
         );
       }
 
+      const resolvedInputs = resolveCodexInvocationInputs(opts, defaults, {
+        operation: 'worktreeEdit',
+      });
       const args = [
         'exec',
         '-s',
@@ -671,8 +1060,8 @@ export function createCodexProvider(providerConfig = {}) {
         '-c',
         'sandbox_workspace_write.exclude_slash_tmp=true',
       ];
-      appendProfileFlag(args, opts, defaults);
-      appendModelAndConfigFlags(args, opts, defaults);
+      appendProfileFlag(args, resolvedInputs);
+      appendModelAndConfigFlags(args, resolvedInputs);
       args.push('-');
 
       return {
@@ -683,6 +1072,7 @@ export function createCodexProvider(providerConfig = {}) {
         mode: 'workspace-write',
         requiresGitRepo: true,
         attribution: buildCodexAttribution(opts, defaults),
+        route: resolvedInputs.route,
       };
     },
 
@@ -701,8 +1091,11 @@ export function createCodexProvider(providerConfig = {}) {
         );
       }
 
+      const resolvedInputs = resolveCodexInvocationInputs(opts, defaults, {
+        operation: 'worktreeResume',
+      });
       const args = ['exec', '-s', 'workspace-write', '-C', opts.cwd];
-      appendProfileFlag(args, opts, defaults);
+      appendProfileFlag(args, resolvedInputs);
       args.push(
         'resume',
         '--json',
@@ -715,7 +1108,7 @@ export function createCodexProvider(providerConfig = {}) {
         '-c',
         'sandbox_workspace_write.exclude_slash_tmp=true',
       );
-      appendModelAndConfigFlags(args, opts, defaults);
+      appendModelAndConfigFlags(args, resolvedInputs);
       args.push('--', sessionId, '-');
 
       return {
@@ -726,6 +1119,7 @@ export function createCodexProvider(providerConfig = {}) {
         mode: 'workspace-write',
         requiresGitRepo: true,
         attribution: buildCodexAttribution(opts, defaults),
+        route: resolvedInputs.route,
       };
     },
 
@@ -736,11 +1130,15 @@ export function createCodexProvider(providerConfig = {}) {
       return CANONICAL_UUID_RE.test(trimmed) ? trimmed.toLowerCase() : trimmed;
     },
 
+    parseSessionReference: parseCodexSessionReference,
+
+    classifyFailureLine: classifyCodexFailureLine,
+
     extractEventSummary(line) {
       const event = parseCodexJsonLine(line);
       if (!event) return null;
-      if (event.type === 'thread.started' && typeof event.thread_id === 'string') {
-        return { sessionId: event.thread_id, eventType: event.type, isTerminal: false };
+      if (event.type === 'thread.started') {
+        return summarizeCodexThreadStarted(event);
       }
       if (event.type === 'item.completed' && event.item?.type) {
         return { eventType: `${event.type}:${event.item.type}`, isTerminal: false };

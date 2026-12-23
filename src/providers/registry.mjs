@@ -1,4 +1,19 @@
-import { assertProviderAdapter } from './base.mjs';
+import {
+  assertProviderAdapter,
+  deriveContinuityContract,
+  getValidatedDeclarations,
+  normalizeConfiguredDefaults,
+} from './base.mjs';
+
+const VALID_AUTH_STATUSES = new Set(['authenticated', 'unauthenticated', 'unknown']);
+
+function nonEmptyStringOrNull(value) {
+  return typeof value === 'string' && value.trim().length > 0 ? value : null;
+}
+
+function stringOrNull(value) {
+  return typeof value === 'string' ? value : null;
+}
 
 export class ProviderRegistry {
   #providers = new Map();
@@ -47,35 +62,70 @@ export class ProviderRegistry {
     const adapters = this.list();
     return Promise.all(
       adapters.map(async (adapter) => {
+        const validated = getValidatedDeclarations(adapter);
+        const declaredMeta = {
+          id: adapter.id,
+          displayName: adapter.displayName ?? adapter.id,
+          defaultVendor: adapter.defaultVendor ?? null,
+          isDefault: adapter.id === this.#defaultProviderId,
+          capabilities: { ...(validated ? validated.capabilities : adapter.capabilities) },
+          continuity: deriveContinuityContract(adapter),
+          configuredDefaults: {
+            ...(validated
+              ? validated.configuredDefaults
+              : normalizeConfiguredDefaults(adapter.configuredDefaults)),
+          },
+        };
+
+        const failClosed = (error) => ({
+          available: false,
+          version: null,
+          resolvedCommand: null,
+          authStatus: 'unknown',
+          authDetail: null,
+          authHint: null,
+          error,
+          ...declaredMeta,
+        });
+
         try {
           const detection = await adapter.detect(options);
+          if (!detection || typeof detection !== 'object' || Array.isArray(detection)) {
+            return failClosed(
+              `Provider "${adapter.id}" detect() returned an invalid detection payload.`,
+            );
+          }
+          if (typeof detection.available !== 'boolean') {
+            return failClosed(
+              `Provider "${adapter.id}" detect() returned a non-boolean \`available\` value.`,
+            );
+          }
+          if (
+            detection.authStatus !== undefined &&
+            !VALID_AUTH_STATUSES.has(detection.authStatus)
+          ) {
+            return failClosed(
+              `Provider "${adapter.id}" detect() returned an invalid \`authStatus\` value.`,
+            );
+          }
+
+          const runtimeHealth = {
+            available: detection.available,
+            version: nonEmptyStringOrNull(detection.version),
+            resolvedCommand: nonEmptyStringOrNull(detection.resolvedCommand),
+            authStatus: detection.authStatus ?? 'unknown',
+            authDetail: stringOrNull(detection.authDetail),
+            authHint: stringOrNull(detection.authHint),
+            error: stringOrNull(detection.error),
+          };
+
+          // Authoritative adapter metadata always wins over detect() runtime health.
           return {
-            id: adapter.id,
-            displayName: adapter.displayName ?? adapter.id,
-            isDefault: adapter.id === this.#defaultProviderId,
-            capabilities: { ...adapter.capabilities },
-            authStatus: 'unknown',
-            authDetail: null,
-            authHint: null,
-            ...detection,
-            // Declared (validated) adapter metadata wins over anything detect() returns.
-            defaultVendor: adapter.defaultVendor ?? null,
+            ...runtimeHealth,
+            ...declaredMeta,
           };
         } catch (err) {
-          return {
-            id: adapter.id,
-            displayName: adapter.displayName ?? adapter.id,
-            defaultVendor: adapter.defaultVendor ?? null,
-            isDefault: adapter.id === this.#defaultProviderId,
-            capabilities: { ...adapter.capabilities },
-            available: false,
-            version: null,
-            resolvedCommand: null,
-            authStatus: 'unknown',
-            authDetail: null,
-            authHint: null,
-            error: err instanceof Error ? err.message : String(err),
-          };
+          return failClosed(err instanceof Error ? err.message : String(err));
         }
       }),
     );

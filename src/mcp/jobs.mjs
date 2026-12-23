@@ -1,6 +1,17 @@
 import crypto from 'node:crypto';
+import {
+  FAILURE_CODES,
+  FAILURE_CODE_PRIORITY,
+  classifyCommonFailureLine,
+  createFailureEvidenceTracker,
+  hasControlChars,
+  resolveOperationDescriptor,
+  stripOuterAsciiSpaces,
+} from '../providers/base.mjs';
 import { PARLEY_DEPTH_ENV } from '../utils/config.mjs';
 import { DEFAULT_MAX_OUTPUT_BYTES, spawnProcess } from '../utils/exec.mjs';
+
+const MAX_OBSERVED_SESSION_IDS = 5;
 
 class RingBuffer {
   #limit;
@@ -25,11 +36,13 @@ class RingBuffer {
   }
 }
 
-function waitForJobs(jobs, ms, signal = null) {
+function waitForJobs(jobs, ms, signal = null, { waitForSettlement = false } = {}) {
   if (signal?.aborted) {
     return Promise.resolve({ settled: false, aborted: true });
   }
-  const activeJobs = jobs.filter((job) => job.finishedAt === null);
+  const activeJobs = jobs.filter((job) =>
+    waitForSettlement ? !job.processSettled : job.finishedAt === null,
+  );
   if (activeJobs.length === 0) {
     return Promise.resolve({ settled: true, aborted: false });
   }
@@ -111,6 +124,243 @@ function mergeWarnings(...lists) {
   return merged;
 }
 
+// Every emitted ID participates in exclusion. Only authoritative events can verify a turn.
+function createIdentityObserver(job, provider, onSessionId, onIdentityInvalid) {
+  const isDeclared = job.opDesc !== null;
+  const notifySessionId = (sid) => {
+    if (!sid || typeof onSessionId !== 'function') return;
+    try {
+      onSessionId(sid);
+    } catch {
+      // Never break stream parsing if reservation attachment throws.
+    }
+  };
+  const markInvalid = () => {
+    if (!isDeclared) return;
+    job.identityInvalid = true;
+    job.identityConflictReason ??= 'invalid_event';
+    try {
+      onIdentityInvalid?.();
+    } catch {
+      // Keep draining even if the reservation hook fails.
+    }
+  };
+
+  function computeIdentityKey(rawId) {
+    if (
+      typeof rawId !== 'string' ||
+      !rawId.length ||
+      rawId !== stripOuterAsciiSpaces(rawId) ||
+      hasControlChars(rawId)
+    ) {
+      return { ok: false, error: 'invalid' };
+    }
+    if (job.identitySpec?.comparison === 'exact') return { ok: true, key: rawId };
+    try {
+      const normalized = typeof provider.normalizeSessionId === 'function'
+        ? provider.normalizeSessionId(rawId)
+        : rawId;
+      if (typeof normalized === 'string' && normalized.trim()) {
+        return { ok: true, key: normalized.trim() };
+      }
+    } catch {
+      // A failed normalizer cannot provide a comparison key.
+    }
+    return { ok: false, error: 'normalizer_failed' };
+  }
+
+  const requestedKeyResult = isDeclared && job.requestedSessionId !== null
+    ? computeIdentityKey(job.requestedSessionId)
+    : null;
+  if (requestedKeyResult && !requestedKeyResult.ok) markInvalid();
+  let firstValidKey = null;
+
+  function recordObservedIdentity(rawId, { authoritative = true } = {}) {
+    if (!authoritative) return false;
+    job.authoritativeEventCount += 1;
+    const res = computeIdentityKey(rawId);
+    if (!res.ok) {
+      markInvalid();
+      return false;
+    }
+    if (!job.observedKeys.has(res.key)) {
+      if (job.observedKeys.size < MAX_OBSERVED_SESSION_IDS) {
+        job.observedKeys.add(res.key);
+        job.observedSessionIds.push(rawId);
+      } else {
+        job.observedTruncated = true;
+      }
+    }
+    // Compare even after the reporting cap. A return to the first ID cannot undo a flip.
+    if (job.firstValidObservedSessionId === null) {
+      job.firstValidObservedSessionId = rawId;
+      firstValidKey = res.key;
+    } else if (res.key !== firstValidKey) {
+      job.identityConflictReason = 'contradiction';
+    }
+    if (job.isContinuation && requestedKeyResult?.ok && res.key !== requestedKeyResult.key) {
+      job.identityConflictReason ??= 'mismatch';
+    }
+    return true;
+  }
+
+  function observeEmission(rawId, options) {
+    recordObservedIdentity(rawId, options);
+    notifySessionId(rawId);
+  }
+
+  return {
+    markInvalid,
+    observeSummary(summary) {
+      if (isDeclared && summary.sessionIdInvalid === true) {
+        job.authoritativeEventCount += 1;
+        markInvalid();
+      }
+      if (!summary.sessionId) return;
+      if (!isDeclared) {
+        job.legacySessionId ||= summary.sessionId;
+        notifySessionId(summary.sessionId);
+        return;
+      }
+      observeEmission(summary.sessionId, {
+        authoritative:
+          summary.identityEvent === true ||
+          Boolean(job.identitySpec?.evidenceEvents?.includes(summary.eventType)),
+      });
+    },
+    observeFinal(parsed) {
+      if (!isDeclared) {
+        if (parsed.sessionId) {
+          job.legacySessionId = parsed.sessionId;
+          notifySessionId(parsed.sessionId);
+        }
+        return;
+      }
+      const evidence = parsed.identityEvidence;
+      const hasEvidence = evidence !== null && typeof evidence === 'object';
+      if (hasEvidence) {
+        const authoritative = evidence.authoritative === true;
+        if (Array.isArray(evidence.observedSessionIds)) {
+          for (const id of evidence.observedSessionIds) {
+            observeEmission(id, { authoritative });
+          }
+        }
+        if (evidence.observedTruncated === true) job.observedTruncated = true;
+        if (evidence.invalid === true) markInvalid();
+        if (evidence.conflict === true) job.identityConflictReason = 'contradiction';
+      }
+      if (parsed.sessionId != null && !job.observedSessionIds.includes(parsed.sessionId)) {
+        observeEmission(parsed.sessionId, {
+          authoritative: hasEvidence ? evidence.authoritative === true : job.authoritativeEventCount > 0,
+        });
+      }
+    },
+  };
+}
+
+function snapshotSessionId(job) {
+  if (job.opDesc === null) return job.legacySessionId;
+  if (job.status === 'completed') return job.verifiedSessionId;
+  if (job.isContinuation) return job.requestedSessionId;
+  if (
+    job.status === 'running' &&
+    job.isDeclaredCreate &&
+    !job.identityInvalid &&
+    job.identityConflictReason === null
+  ) {
+    return job.firstValidObservedSessionId;
+  }
+  return null;
+}
+
+function failedContinuity(job, reason) {
+  return {
+    operation: job.capKey,
+    requestedSessionId: job.requestedSessionId,
+    confirmed: false,
+    observedSessionIds: [...job.observedSessionIds],
+    ...(job.observedTruncated ? { observedTruncated: true } : {}),
+    reason,
+  };
+}
+
+function finishParsedJob(job, parsed, exitCode, seedWarnings) {
+  const tracker = job.stderrEvidenceTracker;
+  if (Array.isArray(parsed.failureEvidence)) {
+    for (const entry of parsed.failureEvidence) {
+      tracker.record(entry?.source, entry?.code, entry?.line);
+    }
+  }
+  job.warnings = mergeWarnings(seedWarnings, parsed.warnings);
+  const hasConflictOrInvalid = job.identityInvalid || job.identityConflictReason !== null;
+  if (!parsed.ok) {
+    job.status = 'failed';
+    job.errorCode = tracker.getFailureCode() ?? FAILURE_CODES.UNKNOWN;
+    // A parser can supply a higher-priority classification even without a sample line.
+    if (
+      typeof parsed.failureCode === 'string' &&
+      Object.hasOwn(FAILURE_CODE_PRIORITY, parsed.failureCode) &&
+      FAILURE_CODE_PRIORITY[parsed.failureCode] > FAILURE_CODE_PRIORITY[job.errorCode]
+    ) {
+      job.errorCode = parsed.failureCode;
+    }
+    job.error = parsed.error || `Provider "${job.providerId}" exited with code ${exitCode}.`;
+    job.errorEvidence = tracker.getEvidence();
+    if (job.opDesc !== null && hasConflictOrInvalid) {
+      job.continuity = failedContinuity(job, job.identityConflictReason);
+      job.warnings = mergeWarnings(job.warnings, [
+        'Provider also emitted conflicting or invalid session identity evidence before failing.',
+      ]);
+    }
+    return;
+  }
+
+  if (job.opDesc !== null) {
+    const hasConfirmedEvent =
+      job.authoritativeEventCount > 0 &&
+      job.firstValidObservedSessionId !== null &&
+      !hasConflictOrInvalid;
+    if (job.identitySpec.requireConfirmation && !hasConfirmedEvent) {
+      job.status = 'failed';
+      job.errorCode = hasConflictOrInvalid
+        ? FAILURE_CODES.SESSION_IDENTITY_MISMATCH
+        : FAILURE_CODES.SESSION_IDENTITY_UNCONFIRMED;
+      job.continuity = failedContinuity(job, job.identityConflictReason ?? 'unconfirmed');
+      const problem = hasConflictOrInvalid
+        ? 'Provider emitted conflicting or invalid session identity evidence.'
+        : 'Provider did not confirm the session identity.';
+      job.error = `${problem} The provider process already executed and may have produced side effects. Any allocated worktree was preserved.`;
+      return;
+    }
+    if (hasConfirmedEvent) {
+      job.verifiedSessionId = job.firstValidObservedSessionId;
+      job.continuity = {
+        operation: job.capKey,
+        confirmed: true,
+        resumable: Boolean(job.identitySpec.resumable),
+      };
+    } else {
+      job.continuity = {
+        operation: job.capKey,
+        confirmed: false,
+        resumable: false,
+        ...(hasConflictOrInvalid ? { reason: job.identityConflictReason ?? 'invalid_event' } : {}),
+      };
+      if (hasConflictOrInvalid) {
+        job.warnings = mergeWarnings(job.warnings, [
+          'Optional session identity evidence was contradictory or invalid; result is not resumable.',
+        ]);
+      }
+    }
+  }
+  job.status = 'completed';
+  job.result = {
+    response: parsed.response ?? '',
+    warnings: job.warnings,
+    stats: parsed.stats ?? null,
+  };
+}
+
 function normalizeWorktreeMeta(worktree) {
   if (!worktree || typeof worktree !== 'object') return null;
   const worktreePath = nonEmptyStringOrNull(worktree.worktreePath);
@@ -182,7 +432,12 @@ export class JobManager {
   #pruneExpiredJobs() {
     const cutoff = Date.now() - this.#jobRetentionMs;
     for (const [id, job] of this.#jobs.entries()) {
-      if (job.status !== 'running' && job.finishedAt !== null && job.finishedAt < cutoff) {
+      if (
+        job.processSettled === true &&
+        job.status !== 'running' &&
+        job.settledAt !== null &&
+        job.settledAt < cutoff
+      ) {
         this.#jobs.delete(id);
       }
     }
@@ -195,6 +450,8 @@ export class JobManager {
     const lastEvent = job.events.toArray(1)[0]?.type ?? null;
     const diagFields = diagnostics ? { action: job.action, elapsedMs, timings: { ...job.timings } } : {};
     const attributionField = job.attribution ? { attribution: { ...job.attribution } } : {};
+    const routeField = job.route ? { route: { ...job.route } } : {};
+    const sessionId = snapshotSessionId(job);
     const worktreeFields = job.worktree
       ? {
           worktreePath: job.worktree.worktreePath,
@@ -210,7 +467,9 @@ export class JobManager {
         jobId: job.jobId,
         provider: job.providerId,
         mode: job.mode,
-        sessionId: job.sessionId,
+        sessionId,
+        ...(job.continuity ? { continuity: { ...job.continuity } } : {}),
+        ...routeField,
         ...worktreeFields,
         ...attributionField,
         ...diagFields,
@@ -229,18 +488,35 @@ export class JobManager {
     }
 
     if (job.status === 'failed') {
+      const showContinuity =
+        diagnostics ||
+        job.errorCode === FAILURE_CODES.SESSION_IDENTITY_MISMATCH ||
+        job.errorCode === FAILURE_CODES.SESSION_IDENTITY_UNCONFIRMED;
       return {
         status: 'failed',
         jobId: job.jobId,
         provider: job.providerId,
         mode: job.mode,
-        ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
         ...worktreeFields,
         error: job.error,
+        errorCode: job.errorCode ?? FAILURE_CODES.UNKNOWN,
+        ...(typeof job.processExecuted === 'boolean' ? { processExecuted: job.processExecuted } : {}),
+        ...(showContinuity && job.continuity
+          ? { continuity: { ...job.continuity, observedSessionIds: [...job.continuity.observedSessionIds] } }
+          : {}),
         ...(job.warnings.length > 0 || diagnostics ? { warnings: job.warnings } : {}),
         ...(diagnostics ? attributionField : {}),
         ...diagFields,
-        ...(diagnostics ? { stderrTail: job.stderrTail.toArray(20) } : {}),
+        ...(diagnostics
+          ? {
+              ...routeField,
+              ...(job.errorEvidence.length
+                ? { errorEvidence: job.errorEvidence.map((entry) => ({ ...entry })) }
+                : {}),
+              stderrTail: job.stderrTail.toArray(20),
+            }
+          : {}),
         ...extra,
       };
     }
@@ -251,12 +527,14 @@ export class JobManager {
         jobId: job.jobId,
         provider: job.providerId,
         mode: job.mode,
-        ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+        ...(sessionId ? { sessionId } : {}),
         ...worktreeFields,
         elapsedMs,
         ...(!job.processSettled ? { terminationPending: true } : {}),
         ...(job.warnings.length > 0 || diagnostics ? { warnings: job.warnings } : {}),
-        ...(diagnostics ? { ...attributionField, action: job.action, timings: { ...job.timings } } : {}),
+        ...(diagnostics
+          ? { ...attributionField, ...routeField, action: job.action, timings: { ...job.timings } }
+          : {}),
         ...extra,
       };
     }
@@ -266,7 +544,7 @@ export class JobManager {
       jobId: job.jobId,
       provider: job.providerId,
       mode: job.mode,
-      ...(job.sessionId ? { sessionId: job.sessionId } : {}),
+      ...(sessionId ? { sessionId } : {}),
       ...worktreeFields,
       elapsedMs,
       ...(lastEvent ? { lastEvent } : {}),
@@ -274,6 +552,7 @@ export class JobManager {
       ...(diagnostics
         ? {
             ...attributionField,
+            ...routeField,
             action: job.action,
             timings: { ...job.timings },
             recentEvents: job.events.toArray(10),
@@ -292,6 +571,7 @@ export class JobManager {
     worktree = null,
     initialWarnings = [],
     onSessionId = null,
+    onIdentityInvalid = null,
     onPreSpawnRollback = null,
     onCleanup = null,
     asyncMode = false,
@@ -330,6 +610,8 @@ export class JobManager {
         const baseMsg = err instanceof Error ? err.message : String(err);
         const combined = new Error(`${baseMsg} (${rb.warning})`);
         if (err instanceof Error && err.name) combined.name = err.name;
+        if (err?.errorCode) combined.errorCode = err.errorCode;
+        if (err?.errorReason) combined.errorReason = err.errorReason;
         return combined;
       }
       return err;
@@ -359,6 +641,11 @@ export class JobManager {
     }
 
     const seedWarnings = mergeWarnings(initialWarnings);
+    const { capKey, opDesc } = resolveOperationDescriptor(provider, action);
+    const isDeclared = opDesc !== null;
+    const identitySpec = opDesc?.identity ?? null;
+    const isContinuation = identitySpec?.semantics === 'continues' || initialSessionId !== null;
+    const isDeclaredCreate = isDeclared && identitySpec.semantics === 'creates';
     const job = {
       jobId,
       providerId: provider.id,
@@ -367,11 +654,35 @@ export class JobManager {
       status: 'running',
       startedAt,
       finishedAt: null,
+      settledAt: null,
       processSettled: false,
-      sessionId: initialSessionId,
+      processExecuted: null,
+      capKey,
+      opDesc,
+      identitySpec,
+      isContinuation,
+      isDeclaredCreate,
+      requestedSessionId: initialSessionId,
+      legacySessionId: initialSessionId,
+      firstValidObservedSessionId: null,
+      observedSessionIds: [],
+      observedKeys: new Set(),
+      observedTruncated: false,
+      authoritativeEventCount: 0,
+      identityInvalid: false,
+      identityConflictReason: null,
+      verifiedSessionId: null,
+      continuity: null,
       worktree: normalizeWorktreeMeta(worktree),
       worktreeRemoved: false,
       attribution: normalizeInvocationAttribution(invocation.attribution),
+      route: invocation.route
+        ? {
+            model: invocation.route.model ?? null,
+            reasoningEffort: invocation.route.reasoningEffort ?? null,
+            profile: invocation.route.profile ?? null,
+          }
+        : null,
       timings: {
         firstEventMs: null,
         turnCompletedMs: null,
@@ -380,22 +691,19 @@ export class JobManager {
       },
       events: new RingBuffer(this.#maxBufferedLines),
       stderrTail: new RingBuffer(this.#maxBufferedLines),
+      stderrEvidenceTracker: createFailureEvidenceTracker(),
+      streamCallbackError: null,
       warnings: [...seedWarnings],
       result: null,
       error: null,
+      errorCode: null,
+      errorEvidence: [],
       handle: null,
       donePromise: null,
       waiters: new Set(),
     };
 
-    const notifySessionId = (sid) => {
-      if (!sid || typeof onSessionId !== 'function') return;
-      try {
-        onSessionId(sid);
-      } catch {
-        // Never break stream parsing if reservation attachment throws.
-      }
-    };
+    const identity = createIdentityObserver(job, provider, onSessionId, onIdentityInvalid);
 
     const childEnv = {
       ...(this.#baseEnv ?? process.env),
@@ -415,13 +723,13 @@ export class JobManager {
         collectOutput: !useStreamingParser,
         maxOutputBytes: this.#maxOutputBytes,
         onStdoutLine: (line) => {
-          const summary = streamParser
-            ? streamParser.pushLine(line)
-            : typeof provider.extractEventSummary === 'function'
-              ? provider.extractEventSummary(line)
-              : null;
-
-          if (summary) {
+          try {
+            const summary = streamParser
+              ? streamParser.pushLine(line)
+              : typeof provider.extractEventSummary === 'function'
+                ? provider.extractEventSummary(line)
+                : null;
+            if (!summary) return;
             const eventOffsetMs = Math.max(0, Date.now() - startedAt);
             if (job.timings.firstEventMs === null) {
               job.timings.firstEventMs = eventOffsetMs;
@@ -429,19 +737,27 @@ export class JobManager {
             if (summary.isTerminal && job.timings.turnCompletedMs === null) {
               job.timings.turnCompletedMs = eventOffsetMs;
             }
-            if (summary.sessionId) {
-              if (!job.sessionId) {
-                job.sessionId = summary.sessionId;
-              }
-              notifySessionId(summary.sessionId);
-            }
+            identity.observeSummary(summary);
             job.events.push({ at: eventOffsetMs, type: summary.eventType });
+          } catch (err) {
+            job.streamCallbackError ??= err instanceof Error ? err : new Error(String(err));
+            identity.markInvalid();
           }
         },
         onStderrLine: (line) => {
           const trimmed = line.trim();
-          if (trimmed) {
-            job.stderrTail.push(trimmed);
+          if (trimmed) job.stderrTail.push(trimmed);
+          try {
+            if (typeof streamParser?.pushStderrLine === 'function') {
+              streamParser.pushStderrLine(line);
+            } else {
+              const code = typeof provider.classifyFailureLine === 'function'
+                ? provider.classifyFailureLine(line)
+                : classifyCommonFailureLine(line);
+              if (code) job.stderrEvidenceTracker.record('stderr', code, line);
+            }
+          } catch (err) {
+            job.streamCallbackError ??= err instanceof Error ? err : new Error(String(err));
           }
         },
       });
@@ -456,7 +772,10 @@ export class JobManager {
       runCleanupOnce();
       job.status = 'failed';
       job.finishedAt = Date.now();
+      job.settledAt = job.finishedAt;
       job.processSettled = true;
+      job.processExecuted = false;
+      job.errorCode = FAILURE_CODES.UNKNOWN;
       job.error = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
       job.donePromise = Promise.resolve();
       this.#jobs.set(jobId, job);
@@ -466,11 +785,12 @@ export class JobManager {
     job.handle = handle;
     job.donePromise = handle.promise
       .then(async (procResult) => {
-        job.finishedAt = Date.now();
-        const closeOffsetMs = Math.max(0, job.finishedAt - startedAt);
+        if (job.finishedAt === null) job.finishedAt = Date.now();
+        const closeOffsetMs = Math.max(0, Date.now() - startedAt);
         job.timings.exitMs = procResult.timings?.exitMs ?? closeOffsetMs;
         job.timings.closeMs = procResult.timings?.closeMs ?? closeOffsetMs;
 
+        job.processExecuted = procResult.spawnFailed !== true;
         if (procResult.spawnFailed === true) {
           const rb = await runRollbackOnce();
           if (rb) {
@@ -486,14 +806,17 @@ export class JobManager {
           return;
         }
 
-        if (procResult.error) {
+        const executionError = procResult.error || job.streamCallbackError;
+        if (executionError) {
           job.status = 'failed';
-          job.error = procResult.error.message || String(procResult.error);
+          job.errorCode = FAILURE_CODES.UNKNOWN;
+          job.error = executionError.message || String(executionError);
           return;
         }
 
         if (!streamParser && procResult.outputTruncated?.stdout) {
           job.status = 'failed';
+          job.errorCode = FAILURE_CODES.UNKNOWN;
           job.error = `Provider "${provider.id}" stdout exceeded the ${this.#maxOutputBytes}-byte capture limit.`;
           return;
         }
@@ -508,31 +831,17 @@ export class JobManager {
           }
         } catch (parseErr) {
           job.status = 'failed';
+          job.errorCode = FAILURE_CODES.UNKNOWN;
           job.error = `Failed to parse ${provider.id} output: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`;
           return;
         }
 
-        if (parsed.sessionId) {
-          job.sessionId = parsed.sessionId;
-          notifySessionId(parsed.sessionId);
-        }
-        job.warnings = mergeWarnings(seedWarnings, parsed.warnings);
-
-        if (parsed.ok) {
-          job.status = 'completed';
-          job.result = {
-            response: parsed.response ?? '',
-            warnings: job.warnings,
-            stats: parsed.stats ?? null,
-          };
-        } else {
-          job.status = 'failed';
-          job.error = parsed.error || `Provider "${provider.id}" exited with code ${procResult.exitCode}.`;
-        }
+        identity.observeFinal(parsed);
+        finishParsedJob(job, parsed, procResult.exitCode, seedWarnings);
       })
       .catch((procErr) => {
-        job.finishedAt = Date.now();
-        const closeOffsetMs = Math.max(0, job.finishedAt - startedAt);
+        if (job.finishedAt === null) job.finishedAt = Date.now();
+        const closeOffsetMs = Math.max(0, Date.now() - startedAt);
         if (job.timings.exitMs === null) {
           job.timings.exitMs = closeOffsetMs;
         }
@@ -543,10 +852,12 @@ export class JobManager {
           return;
         }
         job.status = 'failed';
+        job.errorCode = FAILURE_CODES.UNKNOWN;
         job.error = procErr instanceof Error ? procErr.message : String(procErr);
       })
       .finally(() => {
         job.processSettled = true;
+        job.settledAt = Date.now();
         runCleanupOnce();
         for (const listener of [...job.waiters]) {
           listener();
@@ -666,7 +977,7 @@ export class JobManager {
     if (job.handle && typeof job.handle.cancel === 'function') {
       job.handle.cancel();
     }
-    await waitForJobs([job], 2_000);
+    await waitForJobs([job], 2_000, null, { waitForSettlement: true });
     if (job.finishedAt === null) {
       job.finishedAt = Date.now();
     }

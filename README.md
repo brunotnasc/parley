@@ -120,11 +120,11 @@ Per-call tool parameters override `~/.parley/config.json`, which overrides the p
 
 | Tool | Mode | Purpose |
 | :--- | :--- | :--- |
-| `parley_providers` | Local check | Lists registered providers (with `defaultVendor`), CLI versions, availability, capabilities, delegation status, and the trusted `preferredRuntime` setting. |
-| `parley_ask` | Read-only | Initial consultation with an external provider; returns `sessionId` + `response` (or `jobId`). |
-| `parley_resume` | Read-only | Continues a prior provider thread (`sessionId`) in read-only mode for follow-ups or council rebuttals. |
-| `parley_review` | Read-only | Runs native code review (`uncommitted`, `base`, or `commit` scope). |
-| `parley_edit_worktree` | Isolated Git worktree | Explicit delegated edits in a Parley-managed detached Git worktree (`{ cwd, prompt }` to create; `{ cwd, sessionId, worktreePath, prompt }` to continue; `{ cwd, sessionId, freshWorktree: true, prompt }` for a fresh `HEAD` worktree). |
+| `parley_providers` | Local check | Lists registered providers (with `defaultVendor`, `continuity`, and `configuredDefaults`), CLI versions, availability, capabilities, delegation status, and the trusted `preferredRuntime` setting. |
+| `parley_ask` | Read-only | Initial consultation with an external provider; returns verified `sessionId`, `continuity`, `route`, and `response` (or `jobId`, where running creation IDs are provisional until completion). |
+| `parley_resume` | Read-only | Continues a prior resumable thread (`continuity.resumable: true`) in read-only mode for follow-ups or council rebuttals. Codex accepts canonical UUIDs or strict lowercase `codex://threads/<uuid>` URIs (bare thread names are rejected). |
+| `parley_review` | Read-only | Runs native code review (`uncommitted`, `base`, `commit`, or `custom` scope). Returns `continuity.resumable: false`; start a fresh call with context rather than resuming a review thread. |
+| `parley_edit_worktree` | Isolated Git worktree | Explicit delegated edits in a Parley-managed detached Git worktree (`{ cwd, prompt }` to create; `{ cwd, sessionId, worktreePath, prompt }` to continue; `{ cwd, sessionId, freshWorktree: true, prompt }` for a fresh `HEAD` worktree; Codex continuations require bare canonical UUIDs and reject native URIs). |
 | `parley_job_status` | Local check | Polls or waits (`30s` default) on a single `jobId` or batch `jobIds`. |
 | `parley_job_cancel` | Local control | Gracefully terminates an active background job (`jobId`). |
 

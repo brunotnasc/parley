@@ -125,21 +125,21 @@ export function validateToolArguments(schema, args) {
   const required = Array.isArray(schema.required) ? schema.required : [];
 
   for (const reqKey of required) {
-    if (!(reqKey in value) || value[reqKey] === undefined || value[reqKey] === null) {
+    if (!Object.hasOwn(value, reqKey) || value[reqKey] === undefined || value[reqKey] === null) {
       errors.push(`missing required parameter "${reqKey}"`);
     }
   }
 
   if (schema.additionalProperties === false) {
     for (const key of Object.keys(value)) {
-      if (!(key in properties)) {
+      if (!Object.hasOwn(properties, key)) {
         errors.push(`unexpected parameter "${key}"`);
       }
     }
   }
 
   for (const [key, propSchema] of Object.entries(properties)) {
-    if (!(key in value) || value[key] === undefined) continue;
+    if (!Object.hasOwn(value, key) || value[key] === undefined) continue;
     const val = value[key];
 
     if (!validateScalarConstraints(`parameter "${key}"`, val, propSchema, errors)) {

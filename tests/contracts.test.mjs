@@ -10,7 +10,13 @@ import { runCli } from '../bin/parley.mjs';
 import { JobManager } from '../src/mcp/jobs.mjs';
 import { MCP_META_KEYS } from '../src/mcp/protocol.mjs';
 import { createParleyServer, createParleyTools, parseJobToolText } from '../src/mcp/server.mjs';
-import { assertProviderAdapter } from '../src/providers/base.mjs';
+import {
+  assertProviderAdapter,
+  classifyCommonFailureLine,
+  createFailureEvidenceTracker,
+  deriveContinuityContract,
+  stripOuterAsciiSpaces,
+} from '../src/providers/base.mjs';
 import { createCodexProvider } from '../src/providers/codex.mjs';
 import { ProviderRegistry } from '../src/providers/registry.mjs';
 import { DEFAULT_CONFIG } from '../src/utils/config.mjs';
@@ -1636,4 +1642,550 @@ describe('Synthetic multi-provider session, isolation, and capability contracts'
       h.cleanup();
     }
   });
+});
+
+function createContinuityProvider({ resumeReadOnly = true } = {}) {
+  const stub = createContractStubProvider();
+  const operation = (semantics, enforcedReadOnly, resumable = true) => ({
+    supported: true,
+    enforcedReadOnly,
+    identity: {
+      semantics, comparison: 'exact', requireConfirmation: resumable, resumable,
+      evidenceEvents: ['session'],
+    },
+  });
+  const classifyFailureLine = (line) =>
+    line.includes('writer already active') ? 'vendor_active_writer' : classifyCommonFailureLine(line);
+  return {
+    ...stub,
+    id: 'authoritative',
+    operations: {
+      ask: operation('creates', true),
+      resume: operation('continues', resumeReadOnly),
+      review: operation('ephemeral', true, false),
+      worktreeEdit: operation('creates', false),
+      worktreeResume: operation('continues', false),
+    },
+    nativeLinks: { schemes: [], acceptReadOnly: false, generate: false, uriTemplate: null },
+    configuredDefaults: { model: 'example-model', profile: null, reasoningEffort: null },
+    parseSessionReference: (raw) => ({ sessionId: stripOuterAsciiSpaces(raw), source: 'id' }),
+    buildAskInvocation(opts) {
+      return { ...stub.buildAskInvocation(opts), route: this.configuredDefaults };
+    },
+    classifyFailureLine,
+    createOutputParser() {
+      const tracker = createFailureEvidenceTracker();
+      let sessionId = null;
+      let failure = null;
+      let response = '';
+      return {
+        pushStderrLine(line) {
+          tracker.record('stderr', classifyFailureLine(line), line);
+        },
+        pushLine(line) {
+          const event = JSON.parse(line);
+          if (event.type === 'session') {
+            sessionId = event.id;
+            return { eventType: event.type, identityEvent: true, sessionId };
+          }
+          if (event.type === 'turn.failed') failure = event.error;
+          if (event.type === 'message') response = event.text;
+          return { eventType: event.type };
+        },
+        finalize() {
+          return {
+            ok: !failure,
+            error: failure,
+            response,
+            sessionId,
+            failureCode: tracker.getFailureCode(),
+            failureEvidence: tracker.getEvidence(),
+          };
+        },
+      };
+    },
+  };
+}
+
+async function createContinuityReplay(t, version, { jobRetentionMs = 60_000 } = {}) {
+  const registry = new ProviderRegistry().register(createContinuityProvider()).register(createContractStubProvider());
+  const children = [];
+  let rollbacks = 0;
+  const client = createInProcessClient({
+    config: { ...DEFAULT_CONFIG, defaultProvider: 'authoritative', jobRetentionMs },
+    depth: 0,
+    registry,
+    checkGitRepo: async () => true,
+    worktreeOps: {
+      async createManagedWorktree() {
+        return {
+          worktreePath: '/workspace/wt_example',
+          baseCommit: 'b'.repeat(40),
+          removePreSpawnWorktree() {
+            rollbacks++;
+            return { removed: true };
+          },
+        };
+      },
+      async assertValidManagedWorktree({ worktreePath }) {
+        return { worktreePath, headCommit: 'a'.repeat(40) };
+      },
+    },
+    spawnFn: ({ onStdoutLine, onStderrLine, collectOutput }) => {
+      const proc = Promise.withResolvers();
+      const cancellation = Promise.withResolvers();
+      const emit = (event) => onStdoutLine(JSON.stringify(event));
+      const child = {
+        emit,
+        session: (id) => emit({ type: 'session', id }),
+        stderr: onStderrLine,
+        linger: false,
+        cancelRequested: cancellation.promise,
+        close: (result = {}) => proc.resolve({ exitCode: 0, stdout: '', stderr: '', ...result }),
+      };
+      children.push(child);
+      if (collectOutput) {
+        child.close({ stdout: JSON.stringify({ sessionId: 'legacy-id', response: 'legacy result' }) });
+      }
+      return {
+        promise: proc.promise,
+        cancel() {
+          cancellation.resolve();
+          if (!child.linger) child.close({ cancelled: true });
+        },
+      };
+    },
+  });
+  t.after(client.close);
+  const clientInfo = { name: 'continuity-replay', version: '1.0.0' };
+  let meta;
+  if (version === '2025-11-25') {
+    await client.request('initialize', { protocolVersion: version, clientInfo, capabilities: {} });
+    client.notify('notifications/initialized', {});
+  } else {
+    meta = {
+      [MCP_META_KEYS.PROTOCOL_VERSION]: version,
+      [MCP_META_KEYS.CLIENT_INFO]: clientInfo,
+      [MCP_META_KEYS.CLIENT_CAPABILITIES]: {},
+    };
+  }
+  const call = async (name, params) => {
+    const { result, error } = await client.request('tools/call', { _meta: meta, name, arguments: params });
+    assert.equal(error, undefined);
+    const wire = result.content[0].text;
+    const data = parseJobToolText(wire);
+    assert.equal(result.isError, ['error', 'failed'].includes(data.status));
+    return { data, wire };
+  };
+  const start = async (name, extra = {}) => {
+    const params = { cwd: '.', async: true, ...(name === 'parley_review' ? {} : { prompt: 'Sample' }), ...extra };
+    return (await call(name, params)).data;
+  };
+  const status = async (job, diagnostics = false) =>
+    (await call('parley_job_status', { jobId: job.jobId, waitMs: 500, diagnostics })).data;
+  const cancel = async (job) => (await call('parley_job_cancel', { jobId: job.jobId })).data;
+  return {
+    start, cancel, status,
+    ask: () => start('parley_ask'),
+    resume: (sessionId) => start('parley_resume', { sessionId }),
+    batch: (jobs, diagnostics = false) => call('parley_job_status', {
+      jobIds: jobs.map((job) => job.jobId), diagnostics, waitMs: 0,
+    }),
+    get child() { return children.at(-1); },
+    get rollbacks() { return rollbacks; },
+  };
+}
+
+describe('Deterministic continuity contracts', () => {
+  it('requires enforced read-only execution on both companion operations', () => {
+    const adapter = assertProviderAdapter(createContinuityProvider({ resumeReadOnly: false }));
+    assert.equal(adapter.operations.ask.enforcedReadOnly, true);
+    assert.equal(deriveContinuityContract(adapter).enforcedReadOnly, false);
+    assert.equal(deriveContinuityContract(createContinuityProvider()).enforcedReadOnly, true);
+  });
+
+  for (const version of ['2025-11-25', '2026-07-28']) {
+    describe(version, () => {
+      it('replays verified, missing, mismatched and legacy identities through tools/call', async (t) => {
+        const h = await createContinuityReplay(t, version);
+        for (const [operation, name, requested, emitted, code] of [
+          ['ask', 'parley_ask', null, 'A', null],
+          ['ask', 'parley_ask', null, null, 'session_identity_unconfirmed'],
+          ['ask', 'parley_ask', null, ['A', 'B', 'A'], 'session_identity_mismatch'],
+          ['resume', 'parley_resume', 'A', 'A', null],
+          ['resume', 'parley_resume', 'A', null, 'session_identity_unconfirmed'],
+          ['resume', 'parley_resume', 'A', 'B', 'session_identity_mismatch'],
+          ['review', 'parley_review', null, 'R', null],
+        ]) {
+          const running = await h.start(name, requested ? { sessionId: requested } : {});
+          assert.equal(running.status, 'running');
+          if (emitted) {
+            for (const id of [emitted].flat()) h.child.session(id);
+          }
+          h.child.emit({ type: 'message', text: 'synthetic response' });
+          h.child.close();
+          const job = await h.status(running);
+          if (code) {
+            assert.equal(job.status, 'failed');
+            assert.equal(job.errorCode, code);
+            assert.equal(job.processExecuted, true);
+            assert.equal(job.sessionId, requested ?? undefined);
+            assert.equal(job.continuity.requestedSessionId, requested);
+            assert.equal(job.continuity.confirmed, false);
+            assert.equal(job.continuity.operation, operation);
+            assert.equal(job.continuity.reason, Array.isArray(emitted) ? 'contradiction' : emitted ? 'mismatch' : 'unconfirmed');
+            assert.equal(job.response, undefined);
+          } else {
+            assert.equal(job.status, 'completed');
+            assert.equal(job.response, 'synthetic response');
+            assert.equal(job.sessionId, emitted);
+            assert.deepEqual(job.continuity, { operation, confirmed: true, resumable: operation !== 'review' });
+          }
+        }
+        const legacy = await h.start('parley_resume', { provider: 'stub', sessionId: 'original', async: false });
+        assert.equal(legacy.status, 'completed');
+        assert.equal(legacy.sessionId, 'legacy-id');
+        assert.equal(legacy.response, 'legacy result');
+        assert.equal(Object.hasOwn(legacy, 'continuity'), false);
+      });
+
+      it('retains A -> B -> A and late C reservations across cancellation and retention expiry until close', async (t) => {
+        t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 10_000 });
+        const h = await createContinuityReplay(t, version, { jobRetentionMs: 100 });
+        const running = await h.start('parley_edit_worktree', { sessionId: 'A', freshWorktree: true });
+        const child = h.child;
+        child.linger = true;
+        for (const id of ['A', 'B', 'A']) child.session(id);
+        const pending = h.cancel(running);
+        await child.cancelRequested;
+        t.mock.timers.tick(2_000);
+        const cancelled = await pending;
+        assert.equal(cancelled.terminationPending, true);
+        assert.equal(cancelled.sessionId, 'A');
+        assert.equal(cancelled.worktreePath, '/workspace/wt_example');
+        assert.equal(cancelled.continuity, undefined);
+        t.mock.timers.tick(500);
+        await h.cancel(await h.ask()); // Trigger pruning while the cancelled child is alive.
+        assert.deepEqual(await h.status(running), cancelled);
+        assert.deepEqual((await h.batch([running])).data.jobs, [cancelled]);
+        child.session('C');
+        for (const id of ['A', 'B', 'C']) {
+          assert.equal((await h.resume(id)).errorCode, 'parley_session_locked');
+        }
+        const edit = () => h.start('parley_edit_worktree', { sessionId: 'D', worktreePath: running.worktreePath });
+        assert.equal((await edit()).errorCode, 'parley_worktree_locked');
+        child.close({ cancelled: true });
+        await new Promise((resolve) => setImmediate(resolve));
+        const settled = await h.status(running, true);
+        assert.equal(settled.terminationPending, undefined);
+        assert.equal(settled.elapsedMs, cancelled.elapsedMs);
+        assert.equal(settled.timings.closeMs, 2_500);
+        for (const id of ['A', 'B', 'C']) {
+          const retry = await h.resume(id);
+          assert.equal(retry.status, 'running');
+          await h.cancel(retry);
+        }
+        const retry = await edit();
+        assert.equal(retry.status, 'running');
+        await h.cancel(retry);
+        assert.equal(h.rollbacks, 0);
+      });
+
+      it('round-trips a mixed batch with writer contention, conflicting identity and literal delimiters', async (t) => {
+        const h = await createContinuityReplay(t, version);
+        const completed = await h.ask();
+        const body = 'first\n\n<!-- parley:job -->\nsecond';
+        h.child.session('new');
+        h.child.emit({ type: 'message', text: body });
+        h.child.close();
+        const success = await h.status(completed);
+        assert.equal(success.route.model, 'example-model');
+        assert.deepEqual(success.attribution, { expectedVendor: 'stub-vendor' });
+
+        const writer = await h.start('parley_edit_worktree', { sessionId: 'A', freshWorktree: true });
+        h.child.session('A');
+        h.child.stderr('writer already active');
+        for (let i = 0; i < 100; i++) h.child.stderr('noise ' + i);
+        h.child.emit({ type: 'turn.failed', error: 'generic turn failure' });
+        h.child.session('B');
+        h.child.close({ exitCode: 1 });
+        const primary = await h.status(writer);
+        assert.equal(primary.status, 'failed');
+        assert.equal(primary.errorCode, 'vendor_active_writer');
+        assert.equal(primary.error, 'generic turn failure');
+        assert.equal(primary.sessionId, 'A');
+        assert.equal(primary.processExecuted, true);
+        assert.equal(primary.worktreePath, '/workspace/wt_example');
+        assert.equal(primary.baseCommit, 'b'.repeat(40));
+        assert.equal(primary.worktreeRemoved, undefined);
+        assert.equal(primary.continuity, undefined);
+        assert.equal(primary.errorEvidence, undefined);
+        assert.match(primary.warnings[0], /conflicting or invalid/);
+        assert.equal(h.rollbacks, 0);
+        const diagnostic = await h.status(writer, true);
+        assert.equal(diagnostic.continuity.reason, 'contradiction');
+        assert.deepEqual(diagnostic.continuity.observedSessionIds, ['A', 'B']);
+        assert.deepEqual(diagnostic.errorEvidence, [
+          { source: 'stderr', code: 'vendor_active_writer', line: 'writer already active' },
+        ]);
+        assert.equal(diagnostic.stderrTail.length, 20);
+        assert.ok(diagnostic.stderrTail.every((line) => line.startsWith('noise ')));
+
+        const mismatch = await h.resume('A');
+        h.child.session('B');
+        h.child.close();
+        const failed = await h.status(mismatch);
+        assert.equal(failed.errorCode, 'session_identity_mismatch');
+        assert.equal(failed.continuity.reason, 'mismatch');
+        const cancelJob = await h.ask();
+        h.child.session('provisional');
+        const cancelled = await h.cancel(cancelJob);
+        assert.equal(cancelled.status, 'cancelled');
+        assert.equal(cancelled.sessionId, undefined);
+        const jobs = [completed, writer, mismatch, cancelJob];
+        const { data, wire } = await h.batch(jobs);
+        assert.ok(wire.includes('\n\n<!-- parley:job:1 -->\n'));
+        assert.deepEqual(data, {
+          status: 'completed', total: 4, completed: 1, running: 0, failed: 2, cancelled: 1,
+          jobs: [success, primary, failed, cancelled],
+        });
+        assert.equal(data.jobs[0].response, body);
+        const detailed = await h.batch(jobs, true);
+        assert.deepEqual(detailed.data.jobs[1], diagnostic);
+        assert.equal((await h.batch([writer, mismatch, cancelJob])).data.status, 'failed');
+      });
+    });
+  }
+});
+
+describe('Integrated Codex continuity contracts (real adapter + registry + server + jobs)', () => {
+  for (const version of ['2025-11-25', '2026-07-28']) {
+    it(`enforces Codex continuity, URI exclusion, route reporting, and UUID validation (${version})`, async (t) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-codex-int-'));
+      const spawned = [];
+      let gitChecks = 0;
+      let wtCreates = 0;
+      let wtValidates = 0;
+
+      const codex = createCodexProvider({
+        model: 'cfg-model',
+        reasoningEffort: 'medium',
+        profile: 'cfg-profile',
+      });
+      const registry = new ProviderRegistry({ defaultProvider: 'codex' });
+      registry.register({
+        ...codex,
+        async detect() {
+          return {
+            available: true,
+            version: 'codex-cli 0.177.4-synthetic',
+            resolvedCommand: 'codex',
+            authStatus: 'authenticated',
+            authDetail: 'Authenticated.',
+            authHint: null,
+            error: null,
+          };
+        },
+      });
+
+      const client = createInProcessClient({
+        config: { ...DEFAULT_CONFIG, defaultProvider: 'codex' },
+        registry,
+        depth: 0,
+        checkGitRepo: async () => {
+          gitChecks += 1;
+          return true;
+        },
+        worktreeOps: {
+          createManagedWorktree: async () => {
+            wtCreates += 1;
+            return {
+              worktreePath: path.join(tmpDir, 'wt_000000000001'),
+              baseCommit: 'a'.repeat(40),
+              warnings: [],
+              removePreSpawnWorktree: async () => ({ removed: true, warning: null }),
+            };
+          },
+          assertValidManagedWorktree: async ({ worktreePath }) => {
+            wtValidates += 1;
+            return {
+              worktreePath: path.resolve(worktreePath),
+              headCommit: 'b'.repeat(40),
+            };
+          },
+        },
+        spawnFn: ({ args, onStdoutLine, onStderrLine }) => {
+          let resolveProc;
+          const promise = new Promise((resolve) => {
+            resolveProc = resolve;
+          });
+          const ctrl = {
+            args,
+            emitLine: (line) => onStdoutLine?.(line),
+            emitStderr: (line) => onStderrLine?.(line),
+            close: (exitCode = 0) =>
+              resolveProc({ exitCode, signal: null, cancelled: false, spawnFailed: false, stdout: '', stderr: '' }),
+          };
+          spawned.push(ctrl);
+          return {
+            child: null,
+            resolved: null,
+            cancel: () => resolveProc({ exitCode: null, signal: 'SIGTERM', cancelled: true, stdout: '', stderr: '' }),
+            promise,
+          };
+        },
+      });
+
+      t.after(() => {
+        client.close();
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      });
+
+      const clientInfo = { name: 'codex-int-test', version: '1.0.0' };
+      let meta;
+      if (version === '2025-11-25') {
+        await client.request('initialize', { protocolVersion: version, clientInfo, capabilities: {} });
+        client.notify('notifications/initialized', {});
+      } else {
+        meta = {
+          [MCP_META_KEYS.PROTOCOL_VERSION]: version,
+          [MCP_META_KEYS.CLIENT_INFO]: clientInfo,
+          [MCP_META_KEYS.CLIENT_CAPABILITIES]: {},
+        };
+      }
+      const call = async (name, args) => {
+        const resp = await client.request('tools/call', { _meta: meta, name, arguments: args });
+        assert.equal(resp.error, undefined);
+        const data = JSON.parse(resp.result.content[0].text.split('\n\n')[0]);
+        return { data, raw: resp.result.content[0].text, isError: resp.result.isError };
+      };
+
+      // 1. parley_providers exposes authoritative Codex continuity & configuredDefaults
+      const providersRes = await call('parley_providers', {});
+      assert.equal(providersRes.isError, false);
+      const codexInfo = providersRes.data.providers[0];
+      assert.deepEqual(codexInfo.continuity, {
+        enforcedReadOnly: true,
+        resumableById: true,
+        authoritativeCreation: true,
+        authoritativeContinuation: true,
+        nativeLinks: {
+          schemes: ['codex'],
+          acceptReadOnly: true,
+          generate: true,
+          uriTemplate: 'codex://threads/{sessionId}',
+        },
+      });
+      assert.deepEqual(codexInfo.configuredDefaults, {
+        model: 'cfg-model',
+        reasoningEffort: 'medium',
+        profile: 'cfg-profile',
+      });
+
+      // 2. Reject bare thread name, writable URI, and whitespace-only overrides before Git/worktree/spawn
+      const uuidLower = '00000000-0000-4000-8000-0000000000aa';
+      const uuidUpper = uuidLower.toUpperCase();
+      const nameErr = await call('parley_resume', {
+        provider: 'codex',
+        cwd: tmpDir,
+        sessionId: 'my-thread-alias',
+        prompt: 'No names',
+      });
+      assert.equal(nameErr.isError, true);
+      assert.equal(nameErr.data.status, 'error');
+      assert.equal(nameErr.data.errorCode, 'invalid_session_reference');
+
+      const writableUriErr = await call('parley_edit_worktree', {
+        provider: 'codex',
+        cwd: tmpDir,
+        sessionId: `codex://threads/${uuidLower}`,
+        freshWorktree: true,
+        prompt: 'No URI on write',
+      });
+      assert.equal(writableUriErr.isError, true);
+      assert.equal(writableUriErr.data.status, 'error');
+      assert.equal(writableUriErr.data.errorCode, 'session_uri_not_allowed');
+
+      for (const badOverride of [{ model: '   ' }, { reasoningEffort: '' }, { profile: '  ' }]) {
+        const res = await call('parley_ask', {
+          provider: 'codex',
+          cwd: tmpDir,
+          prompt: 'Bad override',
+          ...badOverride,
+        });
+        assert.equal(res.isError, true);
+        assert.equal(res.data.status, 'error');
+      }
+      assert.equal(wtCreates, 0);
+      assert.equal(wtValidates, 0);
+      assert.equal(spawned.length, 0);
+
+      // 3. Read-only URI resume extracts bare UUID and blocks concurrent bare-UUID writable call
+      const uriResume = await call('parley_resume', {
+        provider: 'codex',
+        cwd: tmpDir,
+        sessionId: `codex://threads/${uuidLower}`,
+        prompt: 'URI follow-up',
+        async: true,
+      });
+      assert.equal(uriResume.isError, false);
+      assert.equal(uriResume.data.status, 'running');
+      assert.equal(uriResume.data.sessionId, uuidLower);
+      assert.ok(spawned.at(-1).args.includes(uuidLower));
+      assert.ok(!spawned.at(-1).args.some((arg) => arg.startsWith('codex://')));
+
+      const beforeWt = wtCreates;
+      const blockedWrite = await call('parley_edit_worktree', {
+        provider: 'codex',
+        cwd: tmpDir,
+        sessionId: uuidUpper,
+        freshWorktree: true,
+        prompt: 'Should collide with URI resume',
+      });
+      assert.equal(blockedWrite.isError, true);
+      assert.equal(blockedWrite.data.status, 'error');
+      assert.equal(blockedWrite.data.errorCode, 'parley_session_locked');
+      assert.equal(wtCreates, beforeWt);
+
+      spawned.at(-1).emitLine(JSON.stringify({ type: 'thread.started', thread_id: uuidLower }));
+      spawned.at(-1).emitLine(
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'URI OK' } }),
+      );
+      spawned.at(-1).emitLine(JSON.stringify({ type: 'turn.completed' }));
+      spawned.at(-1).close(0);
+      const uriDone = await call('parley_job_status', { jobId: uriResume.data.jobId, waitMs: 500 });
+      assert.equal(uriDone.data.status, 'completed');
+      assert.deepEqual(uriDone.data.continuity, {
+        operation: 'resume',
+        confirmed: true,
+        resumable: true,
+      });
+      assert.deepEqual(uriDone.data.route, {
+        model: 'cfg-model',
+        reasoningEffort: 'medium',
+        profile: 'cfg-profile',
+      });
+
+      // 4. Reverse direction: bare UUID resume blocks URI resume; non-UUID Codex output fails invalid_event
+      const askBadOutput = await call('parley_ask', {
+        provider: 'codex',
+        cwd: tmpDir,
+        prompt: 'Emit non-UUID',
+        async: true,
+      });
+      spawned.at(-1).emitLine(JSON.stringify({ type: 'thread.started', thread_id: 'not-a-uuid' }));
+      spawned.at(-1).emitLine(
+        JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Bad ID' } }),
+      );
+      spawned.at(-1).emitLine(JSON.stringify({ type: 'turn.completed' }));
+      spawned.at(-1).close(0);
+      const badDone = await call('parley_job_status', { jobId: askBadOutput.data.jobId, waitMs: 500 });
+      assert.equal(badDone.isError, true);
+      assert.equal(badDone.data.status, 'failed');
+      assert.equal(badDone.data.errorCode, 'session_identity_mismatch');
+      assert.equal(badDone.data.continuity.reason, 'invalid_event');
+      assert.equal(badDone.data.processExecuted, true);
+      assert.ok(gitChecks > 0);
+    });
+  }
 });

@@ -676,6 +676,7 @@ export function spawnProcess({
 
   const promise = new Promise((resolve) => {
     let settled = false;
+    let postSpawnError = null;
     const finish = (payload) => {
       if (settled) return;
       settled = true;
@@ -692,22 +693,28 @@ export function spawnProcess({
     });
 
     child.on('error', (error) => {
-      const closeMs = Math.max(0, Date.now() - startedAt);
-      finish({
-        exitCode: null,
-        signal: null,
-        cancelled,
-        spawnFailed: child.pid === undefined,
-        stdout: stdoutState ? stdoutState.chunks.join('') : '',
-        stderr: stderrState ? stderrState.chunks.join('') : '',
-        outputTruncated: {
-          stdout: Boolean(stdoutState?.truncated),
-          stderr: Boolean(stderrState?.truncated),
-        },
-        error,
-        resolved,
-        timings: { exitMs, closeMs },
-      });
+      if (child.pid === undefined) {
+        const closeMs = Math.max(0, Date.now() - startedAt);
+        finish({
+          exitCode: null,
+          signal: null,
+          cancelled,
+          spawnFailed: true,
+          stdout: stdoutState ? stdoutState.chunks.join('') : '',
+          stderr: stderrState ? stderrState.chunks.join('') : '',
+          outputTruncated: {
+            stdout: Boolean(stdoutState?.truncated),
+            stderr: Boolean(stderrState?.truncated),
+          },
+          error,
+          resolved,
+          timings: { exitMs, closeMs },
+        });
+        return;
+      }
+      if (!postSpawnError) {
+        postSpawnError = error;
+      }
     });
 
     child.on('close', (exitCode, termSignal) => {
@@ -723,7 +730,7 @@ export function spawnProcess({
           stdout: Boolean(stdoutState?.truncated),
           stderr: Boolean(stderrState?.truncated),
         },
-        error: null,
+        error: postSpawnError,
         resolved,
         timings: { exitMs: exitMs ?? closeMs, closeMs },
       });

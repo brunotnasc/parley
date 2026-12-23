@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
 import os from 'node:os';
+import {
+  GENERIC_URI_SCHEME_RE,
+  PRE_JOB_ERROR_CODES,
+  getValidatedDeclarations,
+  hasControlChars,
+  stripOuterAsciiSpaces,
+} from '../providers/base.mjs';
 import { createCodexProvider } from '../providers/codex.mjs';
 import { ProviderRegistry } from '../providers/registry.mjs';
 import {
@@ -29,6 +36,32 @@ const SERVER_INSTRUCTIONS =
   'isolated Git-worktree edits (parley_edit_worktree), and hybrid async jobs (parley_job_status, parley_job_cancel).';
 
 export const BATCH_JOB_DELIMITER = '<!-- parley:job -->';
+const MAX_SESSION_KEYS_PER_TURN = 32;
+
+class ParleyToolError extends Error {
+  constructor(message, { errorCode, errorReason = null } = {}) {
+    super(message);
+    this.name = 'ParleyToolError';
+    this.errorCode = errorCode;
+    this.errorReason = errorReason;
+  }
+}
+
+function formatStructuredToolError(err) {
+  return formatJsonToolResult(
+    {
+      status: 'error',
+      errorCode: err.errorCode,
+      ...(err.errorReason ? { errorReason: err.errorReason } : {}),
+      error: err.message,
+    },
+    { isError: true },
+  );
+}
+
+function invalidSessionReference(message) {
+  return new ParleyToolError(message, { errorCode: PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE });
+}
 
 function assertDirectoryExists(cwd) {
   let stat;
@@ -206,6 +239,65 @@ export function createParleyTools({
   const activeSessions = new Map();
   const unresolvedSessionOwners = new Map();
 
+  function resolveTurnSessionReference(provider, rawSessionId, operation) {
+    if (typeof rawSessionId !== 'string') {
+      throw invalidSessionReference('`sessionId` must be a non-empty string.');
+    }
+    if (hasControlChars(rawSessionId)) {
+      throw invalidSessionReference('`sessionId` must not contain control characters.');
+    }
+    if (typeof provider.parseSessionReference === 'function') {
+      let parsed;
+      try {
+        parsed = provider.parseSessionReference(rawSessionId, { operation });
+      } catch (err) {
+        throw new ParleyToolError(err?.message || String(err), {
+          errorCode: Object.values(PRE_JOB_ERROR_CODES).includes(err?.errorCode)
+            ? err.errorCode
+            : PRE_JOB_ERROR_CODES.INVALID_SESSION_REFERENCE,
+          errorReason: err?.errorReason,
+        });
+      }
+      if (
+        !parsed ||
+        typeof parsed !== 'object' ||
+        ![Object.prototype, null].includes(Object.getPrototypeOf(parsed)) ||
+        typeof parsed.sessionId !== 'string' ||
+        !parsed.sessionId.length ||
+        hasControlChars(parsed.sessionId) ||
+        parsed.sessionId.startsWith('-') ||
+        parsed.sessionId !== stripOuterAsciiSpaces(parsed.sessionId) ||
+        (parsed.source !== 'id' && parsed.source !== 'native-uri')
+      ) {
+        throw invalidSessionReference(`Provider "${provider.id}" returned an invalid session reference.`);
+      }
+      if (operation === 'worktreeResume' && parsed.source === 'native-uri') {
+        throw new ParleyToolError('Writable continuation requires a bare session ID.', {
+          errorCode: PRE_JOB_ERROR_CODES.SESSION_URI_NOT_ALLOWED,
+        });
+      }
+      return parsed.sessionId;
+    }
+
+    const stripped = stripOuterAsciiSpaces(rawSessionId);
+    if (!stripped.length || stripped !== stripped.trim()) {
+      throw invalidSessionReference('`sessionId` must be non-empty with only ASCII spaces as padding.');
+    }
+    const scheme = GENERIC_URI_SCHEME_RE.exec(stripped)?.[1].toLowerCase();
+    if (
+      scheme &&
+      registry.list().some((adapter) => {
+        const links = getValidatedDeclarations(adapter)?.nativeLinks ?? adapter.nativeLinks;
+        return links?.schemes.includes(scheme);
+      })
+    ) {
+      throw new ParleyToolError(`Session URI scheme "${scheme}" conflicts with provider "${provider.id}".`, {
+        errorCode: PRE_JOB_ERROR_CODES.SESSION_PROVIDER_CONFLICT,
+      });
+    }
+    return stripped;
+  }
+
   const normalizeSessionKey = (provider, sessionId) => {
     const raw = String(sessionId).trim();
     if (!raw) {
@@ -253,42 +345,50 @@ export function createParleyTools({
   };
 
   const createTurnReservation = () => {
+    let released = false;
     const owner = Symbol('parley-turn');
     const ownedSessionKeys = new Set();
     const ownedUnresolvedProviders = new Set();
     const ownedWorktreeKeys = new Set();
 
+    const markUnresolvedProvider = (provider) => {
+      if (released) return;
+      addOwner(unresolvedSessionOwners, provider.id, owner);
+      ownedUnresolvedProviders.add(provider.id);
+    };
+
+    const assertExclusiveSession = (provider, sessionId) => {
+      if (hasOtherOwner(unresolvedSessionOwners.get(provider.id), owner)) {
+        throw new ParleyToolError(
+          `Provider "${provider.id}" has an active turn with an unresolved session ID; wait for it to finish before continuing a session.`,
+          { errorCode: PRE_JOB_ERROR_CODES.PARLEY_SESSION_LOCKED, errorReason: 'unresolved_session' },
+        );
+      }
+      let key;
+      try {
+        key = normalizeSessionKey(provider, sessionId);
+      } catch (err) {
+        throw invalidSessionReference(err?.message || String(err));
+      }
+      if (hasOtherOwner(activeSessions.get(key), owner)) {
+        throw new ParleyToolError(
+          `Session "${sessionId}" on provider "${provider.id}" already has an active turn in progress.`,
+          { errorCode: PRE_JOB_ERROR_CODES.PARLEY_SESSION_LOCKED },
+        );
+      }
+      return key;
+    };
+
     return {
+      markUnresolvedProvider,
+      assertExclusiveSession,
       reserveSession(provider, sessionId) {
-        const key = normalizeSessionKey(provider, sessionId);
-        if (hasOtherOwner(unresolvedSessionOwners.get(provider.id), owner)) {
-          throw new Error(
-            `Provider "${provider.id}" has an active turn with an unresolved session ID; wait for it to finish before continuing a session.`,
-          );
-        }
-        if (hasOtherOwner(activeSessions.get(key), owner)) {
-          throw new Error(
-            `Session "${String(sessionId).trim()}" on provider "${provider.id}" already has an active turn in progress.`,
-          );
-        }
+        const key = assertExclusiveSession(provider, sessionId);
         addOwner(activeSessions, key, owner);
         ownedSessionKeys.add(key);
       },
-      assertExclusiveSession(provider, sessionId) {
-        if (!sessionId) return;
-        const key = normalizeSessionKey(provider, sessionId);
-        if (hasOtherOwner(unresolvedSessionOwners.get(provider.id), owner)) {
-          throw new Error(
-            `Provider "${provider.id}" has an active turn with an unresolved session ID; wait for it to finish before continuing a session.`,
-          );
-        }
-        if (hasOtherOwner(activeSessions.get(key), owner)) {
-          throw new Error(
-            `Session "${String(sessionId).trim()}" on provider "${provider.id}" already has an active turn in progress.`,
-          );
-        }
-      },
       attachEmittedSession(provider, sessionId) {
+        if (released) return;
         if (typeof sessionId !== 'string' || sessionId.trim().length === 0) return;
         let key;
         try {
@@ -299,8 +399,11 @@ export function createParleyTools({
           // unresolved owner token so no continuation on this provider can bypass exclusion
           // if the normalizer later recovers with a different canonical form.
           key = JSON.stringify([provider.id, sessionId.trim()]);
-          addOwner(unresolvedSessionOwners, provider.id, owner);
-          ownedUnresolvedProviders.add(provider.id);
+          markUnresolvedProvider(provider);
+        }
+        if (!ownedSessionKeys.has(key) && ownedSessionKeys.size >= MAX_SESSION_KEYS_PER_TURN) {
+          markUnresolvedProvider(provider);
+          return;
         }
         addOwner(activeSessions, key, owner);
         ownedSessionKeys.add(key);
@@ -309,14 +412,16 @@ export function createParleyTools({
         const key = normalizePathKey(canonicalWorktreePath);
         const existing = activeWorktrees.get(key);
         if (existing !== undefined && existing !== owner) {
-          throw new Error(
+          throw new ParleyToolError(
             `Managed worktree "${canonicalWorktreePath}" already has an active edit turn in progress.`,
+            { errorCode: PRE_JOB_ERROR_CODES.PARLEY_WORKTREE_LOCKED },
           );
         }
         activeWorktrees.set(key, owner);
         ownedWorktreeKeys.add(key);
       },
       releaseAll() {
+        released = true;
         for (const key of ownedSessionKeys) {
           removeOwner(activeSessions, key, owner);
         }
@@ -414,6 +519,7 @@ export function createParleyTools({
             action: 'ask',
             invocation,
             onSessionId: (sid) => reservation.attachEmittedSession(provider, sid),
+            onIdentityInvalid: () => reservation.markUnresolvedProvider(provider),
             onCleanup: () => reservation.releaseAll(),
             asyncMode: Boolean(args.async),
             waitMs: args.waitMs,
@@ -434,6 +540,7 @@ export function createParleyTools({
           if (!handedOff) {
             reservation.releaseAll();
           }
+          if (err instanceof ParleyToolError || err?.errorCode) return formatStructuredToolError(err);
           throw err;
         }
       },
@@ -461,30 +568,31 @@ export function createParleyTools({
         if (!provider.capabilities.resume) {
           throw new Error(`Provider "${provider.id}" does not support parley_resume.`);
         }
-        const trimmedSessionId = args.sessionId.trim();
         const reservation = createTurnReservation();
-        // Reserve synchronously before the first await so concurrent turns cannot race.
-        reservation.reserveSession(provider, trimmedSessionId);
         let handedOff = false;
         try {
+          // Resolve aliases and reserve synchronously before the first await.
+          const sessionId = resolveTurnSessionReference(provider, args.sessionId, 'resume');
+          reservation.reserveSession(provider, sessionId);
           const inGitRepo = await checkGitRepo(args.cwd, { signal: ctx?.signal, env: effectiveEnv });
           if (ctx?.signal?.aborted) {
             throw new Error('Request cancelled before provider execution.');
           }
           const invocation = provider.buildResumeInvocation({
             ...args,
-            sessionId: trimmedSessionId,
+            sessionId,
             mode: 'read-only',
             skipGitRepoCheck: !inGitRepo,
           });
-          reservation.assertExclusiveSession(provider, trimmedSessionId);
+          reservation.assertExclusiveSession(provider, sessionId);
           handedOff = true;
           const snapshot = await jobManager.startJob({
             provider,
             action: 'resume',
             invocation,
-            initialSessionId: trimmedSessionId,
+            initialSessionId: sessionId,
             onSessionId: (sid) => reservation.attachEmittedSession(provider, sid),
+            onIdentityInvalid: () => reservation.markUnresolvedProvider(provider),
             onCleanup: () => reservation.releaseAll(),
             asyncMode: Boolean(args.async),
             waitMs: args.waitMs,
@@ -505,6 +613,7 @@ export function createParleyTools({
           if (!handedOff) {
             reservation.releaseAll();
           }
+          if (err instanceof ParleyToolError || err?.errorCode) return formatStructuredToolError(err);
           throw err;
         }
       },
@@ -558,6 +667,7 @@ export function createParleyTools({
             action: 'review',
             invocation,
             onSessionId: (sid) => reservation.attachEmittedSession(provider, sid),
+            onIdentityInvalid: () => reservation.markUnresolvedProvider(provider),
             onCleanup: () => reservation.releaseAll(),
             asyncMode: Boolean(args.async),
             waitMs: args.waitMs,
@@ -578,6 +688,7 @@ export function createParleyTools({
           if (!handedOff) {
             reservation.releaseAll();
           }
+          if (err instanceof ParleyToolError || err?.errorCode) return formatStructuredToolError(err);
           throw err;
         }
       },
@@ -643,16 +754,14 @@ export function createParleyTools({
           );
         }
 
-        const trimmedSessionId = hasSession ? args.sessionId.trim() : null;
         const reservation = createTurnReservation();
-        // Reserve synchronously before the first await so concurrent calls cannot race.
-        if (trimmedSessionId) {
-          reservation.reserveSession(provider, trimmedSessionId);
-        }
-
         let created = null;
         let handedOff = false;
         try {
+          const sessionId = hasSession
+            ? resolveTurnSessionReference(provider, args.sessionId, 'worktreeResume')
+            : null;
+          if (sessionId) reservation.reserveSession(provider, sessionId);
           const inGitRepo = await checkGitRepo(args.cwd, { signal: ctx?.signal, env: effectiveEnv });
           if (ctx?.signal?.aborted) {
             throw new Error('Request cancelled before provider execution.');
@@ -707,7 +816,7 @@ export function createParleyTools({
             invocation = provider.buildWorktreeResumeInvocation({
               ...args,
               cwd: validated.worktreePath,
-              sessionId: trimmedSessionId,
+              sessionId,
               worktreeVerified: true,
             });
             action = 'edit_worktree_resume';
@@ -729,7 +838,7 @@ export function createParleyTools({
             invocation = provider.buildWorktreeResumeInvocation({
               ...args,
               cwd: created.worktreePath,
-              sessionId: trimmedSessionId,
+              sessionId,
               worktreeVerified: true,
             });
             action = 'edit_worktree_resume';
@@ -741,18 +850,19 @@ export function createParleyTools({
             onPreSpawnRollback = created.removePreSpawnWorktree;
           }
 
-          if (trimmedSessionId) {
-            reservation.assertExclusiveSession(provider, trimmedSessionId);
+          if (sessionId) {
+            reservation.assertExclusiveSession(provider, sessionId);
           }
           handedOff = true;
           const snapshot = await jobManager.startJob({
             provider,
             action,
             invocation,
-            initialSessionId: trimmedSessionId,
+            initialSessionId: sessionId,
             worktree: worktreeMeta,
             initialWarnings,
             onSessionId: (sid) => reservation.attachEmittedSession(provider, sid),
+            onIdentityInvalid: () => reservation.markUnresolvedProvider(provider),
             onPreSpawnRollback,
             onCleanup: () => reservation.releaseAll(),
             asyncMode: Boolean(args.async),
@@ -786,11 +896,16 @@ export function createParleyTools({
             reservation.releaseAll();
             if (rollbackWarning) {
               const baseMsg = err instanceof Error ? err.message : String(err);
-              const combined = new Error(`${baseMsg} (${rollbackWarning})`);
+              const message = `${baseMsg} (${rollbackWarning})`;
+              if (err instanceof ParleyToolError || err?.errorCode) {
+                return formatStructuredToolError(new ParleyToolError(message, err));
+              }
+              const combined = new Error(message);
               if (err instanceof Error && err.name) combined.name = err.name;
               throw combined;
             }
           }
+          if (err instanceof ParleyToolError || err?.errorCode) return formatStructuredToolError(err);
           throw err;
         }
       },

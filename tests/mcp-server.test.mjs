@@ -7,7 +7,8 @@ import { PassThrough } from 'node:stream';
 import { describe, it } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BATCH_JOB_DELIMITER, createParleyServer, parseJobToolText } from '../src/mcp/server.mjs';
-import { MCP_META_KEYS } from '../src/mcp/protocol.mjs';
+import { MCP_META_KEYS, validateToolArguments } from '../src/mcp/protocol.mjs';
+import { classifyCommonFailureLine, stripOuterAsciiSpaces } from '../src/providers/base.mjs';
 import { ProviderRegistry } from '../src/providers/registry.mjs';
 import { DEFAULT_CONFIG } from '../src/utils/config.mjs';
 import { spawnProcess } from '../src/utils/exec.mjs';
@@ -1301,6 +1302,7 @@ describe('Parley MCP server (in-process transport)', () => {
 
       // 1. tools/list compact schema budget
       const listed = await client.request('tools/list', {});
+      assert.equal(JSON.stringify(listed.result.tools).length, 3944);
       assert.ok(
         JSON.stringify(listed.result.tools).length <= 4250,
         `expected tools/list <= 4250 chars, got ${JSON.stringify(listed.result.tools).length}`,
@@ -2595,4 +2597,279 @@ describe('Parley MCP server (end-to-end stdio child process)', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+});
+
+describe('MCP session references and turn reservations', () => {
+  const uuid = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee';
+  const uri = 'codex://threads/' + uuid;
+  const worktreePath = '/workspace/wt_example';
+  const args = { cwd: '.', prompt: 'Continue', async: true };
+
+  async function harness(t, version, overrides = {}) {
+    const invocations = [];
+    const references = [];
+    const children = [];
+    const counts = { git: 0, create: 0, validate: 0, rollback: 0 };
+    const operation = (semantics, enforcedReadOnly, resumable = true) => ({
+      supported: true, enforcedReadOnly,
+      identity: {
+        semantics, requireConfirmation: resumable, resumable,
+        comparison: 'provider-normalized', evidenceEvents: ['session'],
+      },
+    });
+    const provider = {
+      ...createStubProvider(invocations),
+      operations: {
+        ask: operation('creates', true),
+        resume: operation('continues', true),
+        review: operation('ephemeral', true, false),
+        worktreeEdit: operation('creates', false),
+        worktreeResume: operation('continues', false),
+      },
+      nativeLinks: { schemes: ['codex'], acceptReadOnly: true, generate: false, uriTemplate: null },
+      configuredDefaults: { model: null, profile: null, reasoningEffort: null },
+      normalizeSessionId: (id) => id.toLowerCase(),
+      parseSessionReference(raw, { operation }) {
+        references.push({ raw, operation });
+        const id = stripOuterAsciiSpaces(raw);
+        if (id === uri) return { source: 'native-uri', sessionId: uuid };
+        if (id.includes('://')) {
+          throw Object.assign(new Error('Wrong provider'), { errorCode: 'session_provider_conflict' });
+        }
+        if (id.trim() !== id) throw new Error('Unexpected whitespace');
+        return { source: 'id', sessionId: id };
+      },
+      createOutputParser: () => ({ pushLine: JSON.parse, finalize: () => ({ ok: true }) }),
+      classifyFailureLine: classifyCommonFailureLine,
+    };
+    const registry = new ProviderRegistry().register(provider)
+      .register({ ...createStubProvider(invocations), id: 'legacy' });
+    const client = createInProcessClient({
+      config: { ...DEFAULT_CONFIG, defaultProvider: 'stub' },
+      depth: 0,
+      registry,
+      checkGitRepo: async () => {
+        counts.git++;
+        await overrides.beforeGit?.();
+        return true;
+      },
+      worktreeOps: {
+        async assertValidManagedWorktree() {
+          counts.validate++;
+          return { worktreePath, headCommit: 'a'.repeat(40) };
+        },
+        async createManagedWorktree() {
+          counts.create++;
+          await overrides.beforeCreate?.();
+          return {
+            worktreePath, baseCommit: 'b'.repeat(40),
+            async removePreSpawnWorktree() {
+              counts.rollback++;
+              return { removed: false, warning: 'Synthetic rollback warning' };
+            },
+          };
+        },
+      },
+      spawnFn: ({ onStdoutLine, onStderrLine }) => {
+        const child = Promise.withResolvers();
+        children.push({
+          emit: (sessionId) => onStdoutLine(JSON.stringify({ eventType: 'session', sessionId })),
+          invalid: () => onStdoutLine(JSON.stringify({ sessionIdInvalid: true })),
+          stderr: onStderrLine,
+          close: () => child.resolve({ exitCode: 0 }),
+        });
+        return { promise: child.promise, cancel: () => child.resolve({ cancelled: true }) };
+      },
+    });
+    t.after(client.close);
+    const clientInfo = { name: 'reference-test', version: '1.0.0' };
+    let meta;
+    if (version === '2025-11-25') {
+      await client.request('initialize', { protocolVersion: version, capabilities: {}, clientInfo });
+      client.notify('notifications/initialized', {});
+    } else {
+      meta = {
+        [MCP_META_KEYS.PROTOCOL_VERSION]: version,
+        [MCP_META_KEYS.CLIENT_INFO]: clientInfo,
+        [MCP_META_KEYS.CLIENT_CAPABILITIES]: {},
+      };
+    }
+    const request = (name, params) => client.request('tools/call', { _meta: meta, name, arguments: params });
+    const call = async (name, params) => {
+      const { result, error } = await request(name, params);
+      assert.equal(error, undefined);
+      const data = parseJobToolText(result.content[0].text);
+      assert.equal(result.isError, data.status === 'error' || data.status === 'failed');
+      return data;
+    };
+    const resume = (sessionId, extra) => call('parley_resume', { ...args, sessionId, ...extra });
+    const edit = (sessionId, extra) => call('parley_edit_worktree', { ...args, sessionId, ...extra });
+    const cancel = ({ jobId }) => call('parley_job_cancel', { jobId });
+    return { request, call, resume, edit, cancel, provider, invocations, references, children, counts };
+  }
+
+  function checkError(result, errorCode, errorReason) {
+    assert.equal(typeof result.error, 'string');
+    assert.deepEqual(result, {
+      status: 'error', errorCode, ...(errorReason ? { errorReason } : {}), error: result.error,
+    });
+  }
+
+  it('ignores inherited required and optional argument values', () => {
+    const inherited = Object.create({ prompt: 'inherited', waitMs: 'wrong type' });
+    const errors = validateToolArguments({
+      properties: { prompt: { type: 'string' }, waitMs: { type: 'integer' } }, required: ['prompt'],
+    }, inherited);
+    assert.deepEqual(errors, ['missing required parameter "prompt"']);
+  });
+
+  for (const version of ['2025-11-25', '2026-07-28']) {
+    describe(version, () => {
+      it('rejects prototype property names with the negotiated validation framing', async (t) => {
+        const h = await harness(t, version);
+        for (const name of ['__proto__', 'constructor', 'toString', 'valueOf', 'hasOwnProperty']) {
+          const extra = JSON.parse('{"' + name + '":"value"}');
+          const response = await h.request('parley_ask', { ...args, ...extra });
+          let message;
+          if (version === '2025-11-25') {
+            assert.equal(response.error.code, -32602);
+            message = response.error.message;
+          } else {
+            assert.equal(response.result.isError, true);
+            message = JSON.parse(response.result.content[0].text).error;
+          }
+          assert.ok(message.includes('unexpected parameter "' + name + '"'));
+        }
+        assert.equal(h.counts.git, 0);
+        assert.equal(h.children.length, 0);
+      });
+
+      it('reserves URI aliases and bare IDs before awaiting Git in either order', async (t) => {
+        const gates = [Promise.withResolvers(), Promise.withResolvers()];
+        let gate;
+        const h = await harness(t, version, { beforeGit: () => gate.promise });
+        for (const [index, first, second] of [[0, uri, uuid.toUpperCase()], [1, uuid, uri]]) {
+          gate = gates[index];
+          const pending = h.resume('  ' + first + ' ');
+          const duplicate = await h.resume(second);
+          checkError(duplicate, 'parley_session_locked');
+          assert.equal(h.counts.git, index + 1);
+          assert.equal(h.children.length, index);
+          gate.resolve();
+          const running = await pending;
+          assert.equal(running.sessionId, uuid);
+          assert.equal(h.invocations[index].opts.sessionId, uuid);
+          assert.equal(h.invocations[index].opts.mode, 'read-only');
+          assert.deepEqual(h.references[index * 2], { raw: '  ' + first + ' ', operation: 'resume' });
+          await h.cancel(running);
+        }
+      });
+
+      it('rejects malformed, foreign and writable URI references before any Git or spawn work', async (t) => {
+        const h = await harness(t, version);
+        for (const sessionId of ['\t' + uuid, uuid + '\n ', ' \0' + uuid, uuid + '\x7f']) {
+          checkError(await h.resume(sessionId), 'invalid_session_reference');
+          checkError(await h.edit(sessionId, { freshWorktree: true }), 'invalid_session_reference');
+        }
+        assert.equal(h.references.length, 0, 'control characters must be rejected before parsing');
+        for (const options of [{ worktreePath }, { freshWorktree: true }]) {
+          checkError(await h.edit(uri, options), 'session_uri_not_allowed');
+          assert.deepEqual(h.references.at(-1), { raw: uri, operation: 'worktreeResume' });
+        }
+        checkError(await h.resume('other://threads/id'), 'session_provider_conflict');
+        checkError(await h.resume(uri.toUpperCase(), { provider: 'legacy' }), 'session_provider_conflict');
+        for (const provider of ['stub', 'legacy']) {
+          for (const sessionId of ['   ', '\u00a0id', 'id\u2003', ' id\t']) {
+            checkError(await h.resume(sessionId, { provider }), 'invalid_session_reference');
+          }
+        }
+        const id = { sessionId: uuid, source: 'id' };
+        for (const parsed of [
+          null, [], Promise.resolve(id), 'id', Object.create(id), { ...id, source: 'unknown' },
+          ...['', ' padded', 'padded ', 'bad\nid', '-flag', 123].map((sessionId) => ({ ...id, sessionId })),
+        ]) {
+          h.provider.parseSessionReference = () => parsed;
+          checkError(await h.resume(uuid), 'invalid_session_reference');
+        }
+        h.provider.parseSessionReference = () => {
+          throw Object.assign(new Error('invalid parser code'), { errorCode: 'unrecognized' });
+        };
+        checkError(await h.resume(uuid), 'invalid_session_reference');
+        assert.deepEqual(h.counts, { git: 0, create: 0, validate: 0, rollback: 0 });
+        assert.equal(h.invocations.length, 0);
+        assert.equal(h.children.length, 0);
+      });
+
+      it('keeps exclusions through close after parser callback exceptions', async (t) => {
+        const h = await harness(t, version);
+        for (const stream of ['stdout', 'stderr']) {
+          const fail = () => { throw new Error('callback failed'); };
+          h.provider.createOutputParser = () => ({
+            pushLine: stream === 'stdout' ? fail : JSON.parse,
+            pushStderrLine: fail,
+            finalize: () => ({ ok: true }),
+          });
+          const running = await h.edit('A', { worktreePath });
+          const child = h.children.at(-1);
+          if (stream === 'stdout') {
+            child.emit('A');
+            checkError(await h.resume('other'), 'parley_session_locked', 'unresolved_session');
+          } else {
+            child.stderr('synthetic');
+            checkError(await h.resume('A'), 'parley_session_locked');
+            checkError(await h.edit('B', { worktreePath }), 'parley_worktree_locked');
+          }
+          child.close();
+          const failed = await h.call('parley_job_status', { jobId: running.jobId, waitMs: 500 });
+          assert.equal(failed.errorCode, 'unknown');
+          assert.equal(failed.error, 'callback failed');
+          const retry = await h.edit('A', { worktreePath });
+          assert.equal(retry.status, 'running');
+          await h.cancel(retry);
+        }
+      });
+
+      it('holds a bounded set of 32 keys, escalates on overflow and ignores late callbacks', async (t) => {
+        const h = await harness(t, version);
+        const ask = await h.call('parley_ask', args);
+        const child = h.children[0];
+        for (let i = 0; i < 32; i++) child.emit('id-' + i);
+        child.emit('ID-31');
+        checkError(await h.resume('id-31'), 'parley_session_locked');
+        const independent = await h.resume('independent');
+        assert.equal(independent.status, 'running');
+        await h.cancel(independent);
+        child.emit('id-32');
+        checkError(await h.resume('independent'), 'parley_session_locked', 'unresolved_session');
+        for (let i = 33; i < 100; i++) child.emit('id-' + i);
+        checkError(await h.edit('other', { worktreePath }), 'parley_session_locked', 'unresolved_session');
+        assert.equal(h.counts.validate, 0);
+        await h.cancel(ask);
+        child.emit('late');
+        child.invalid();
+        for (const id of ['id-0', 'id-32', 'late']) {
+          const resumed = await h.resume(id);
+          assert.equal(resumed.status, 'running');
+          await h.cancel(resumed);
+        }
+      });
+
+      it('returns worktree exclusion errors and preserves unresolved-session details on Form 3 rollback', async (t) => {
+        const h = await harness(t, version, { beforeCreate: () => h.children.at(-1).invalid() });
+        const first = await h.edit('A', { worktreePath });
+        checkError(await h.edit('B', { worktreePath }), 'parley_worktree_locked');
+        await h.cancel(first);
+        const review = await h.call('parley_review', { cwd: '.', async: true });
+        const error = await h.edit('B', { freshWorktree: true });
+        checkError(error, 'parley_session_locked', 'unresolved_session');
+        assert.match(error.error, /unresolved session ID.*Synthetic rollback warning/);
+        assert.equal(h.counts.rollback, 1);
+        assert.equal(h.children.length, 2);
+        await h.cancel(review);
+        const retry = await h.edit('B', { worktreePath });
+        assert.equal(retry.status, 'running');
+        await h.cancel(retry);
+      });
+    });
+  }
 });
