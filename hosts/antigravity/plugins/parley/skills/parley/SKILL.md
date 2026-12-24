@@ -24,7 +24,7 @@ For a cross-vendor consultation, use route evidence to establish that the intend
 
 ## Antigravity Host-Native Boundary
 
-- `invoke_subagent` with `TypeName: "research"` accepts only the tier aliases `inherit`, `flash_lite`, `flash`, and `pro`. The aliases cannot select arbitrary cross-vendor model IDs. An opaque alias establishes a vendor only with a verified host guarantee.
+- `invoke_subagent` with `TypeName: "research"` does not support arbitrary cross-vendor model IDs—it exposes generic tier aliases (`inherit`, `flash_lite`, `flash`, `pro`) and any host-specific internal model choices. An opaque alias establishes a vendor only with a verified host guarantee.
 - Use a fresh `research` subagent with `Model: "inherit"` only when trusted host context or a host contract verifies the active session's vendor and the mechanism enforces fresh-context, read-only access. Inheriting the model serves that vendor. Cross-vendor second opinions on Antigravity currently use available external CLIs until the host offers verified cross-vendor model selection in read-only subagents.
 - Exclude `swarm` because it shares a writable board. Exclude `ConversationService/CreateConversation` because it creates a write-capable top-level conversation without a clean subagent reply and resume contract.
 
