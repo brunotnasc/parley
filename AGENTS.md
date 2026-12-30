@@ -33,3 +33,4 @@
 
 - **Default branch:** `master`.
 - **Commit messages:** Write plain imperative statements without prefixes (do **not** use Conventional Commit tags like `feat:`, `fix:`, `chore:`, or `docs:`). Start with a capitalized imperative verb, keep the subject concise, and omit a trailing period (e.g., `Add Claude Code provider adapter`).
+- **Changelog:** Before opening a PR with user-visible changes, update `## [Unreleased]` in `CHANGELOG.md` with concise Keep a Changelog entries (`Added`, `Changed`, `Fixed`, etc.).

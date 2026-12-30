@@ -6,6 +6,12 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+- Surfaced Parley-configured external defaults (`configuredDefaults` from `parley_providers`) in the Antigravity `parley` and `council` skills and [docs/council-protocol.md](docs/council-protocol.md), replacing stale wording and aligning Council Round 3 `(requested)` reconciliation.
+
+### Fixed
+- Normalized lowercase Windows drive letters on Codex CLI `cwd` and `-C` invocations (drive-rooted and `\\?\`/`\\.\` device paths) to work around case-sensitive hook trust lookups (`openai/codex#68301`).
+
 ## [0.2.0] - 2026-12-23
 
 ### Added
