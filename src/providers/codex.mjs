@@ -1,4 +1,4 @@
-import { resolveCommand, runCommandSimple } from '../utils/exec.mjs';
+import { normalizeWindowsDriveLetter, resolveCommand, runCommandSimple } from '../utils/exec.mjs';
 import {
   FAILURE_CODES,
   GENERIC_URI_SCHEME_RE,
@@ -807,8 +807,9 @@ export function parseCodexOutput(stdout = '', stderr = '', exitCode = 0) {
 
 /**
  * Creates the OpenAI Codex CLI provider adapter.
+ * Normalize drive letters in CLI invocations for Codex's case-sensitive Windows hook trust lookup.
  */
-export function createCodexProvider(providerConfig = {}) {
+export function createCodexProvider(providerConfig = {}, { platform = process.platform } = {}) {
   const command = providerConfig.command ?? 'codex';
   const defaults = {
     command,
@@ -902,6 +903,7 @@ export function createCodexProvider(providerConfig = {}) {
     buildAskInvocation(opts) {
       assertNonEmptyString(opts?.prompt, 'prompt');
       assertNonEmptyString(opts?.cwd, 'cwd');
+      const cwd = normalizeWindowsDriveLetter(opts.cwd, platform);
       const resolvedInputs = resolveCodexInvocationInputs(opts, defaults, { operation: 'ask' });
 
       const args = [
@@ -909,7 +911,7 @@ export function createCodexProvider(providerConfig = {}) {
         '-s',
         'read-only',
         '-C',
-        opts.cwd,
+        cwd,
         '--json',
         '-c',
         'approval_policy="never"',
@@ -924,7 +926,7 @@ export function createCodexProvider(providerConfig = {}) {
       return {
         command,
         args,
-        cwd: opts.cwd,
+        cwd,
         stdinText: opts.prompt,
         mode: 'read-only',
         requiresGitRepo: false,
@@ -942,6 +944,7 @@ export function createCodexProvider(providerConfig = {}) {
       }
       assertNonEmptyString(opts?.prompt, 'prompt');
       assertNonEmptyString(opts?.cwd, 'cwd');
+      const cwd = normalizeWindowsDriveLetter(opts.cwd, platform);
 
       if (opts?.mode !== undefined && opts.mode !== 'read-only') {
         throw new Error(
@@ -950,7 +953,7 @@ export function createCodexProvider(providerConfig = {}) {
       }
 
       const resolvedInputs = resolveCodexInvocationInputs(opts, defaults, { operation: 'resume' });
-      const args = ['exec', '-s', 'read-only', '-C', opts.cwd];
+      const args = ['exec', '-s', 'read-only', '-C', cwd];
       appendProfileFlag(args, resolvedInputs);
       args.push('resume', '--json', '-c', 'approval_policy="never"');
       if (opts.skipGitRepoCheck === true) {
@@ -962,7 +965,7 @@ export function createCodexProvider(providerConfig = {}) {
       return {
         command,
         args,
-        cwd: opts.cwd,
+        cwd,
         stdinText: opts.prompt,
         mode: 'read-only',
         requiresGitRepo: false,
@@ -973,6 +976,7 @@ export function createCodexProvider(providerConfig = {}) {
 
     buildReviewInvocation(opts) {
       assertNonEmptyString(opts?.cwd, 'cwd');
+      const cwd = normalizeWindowsDriveLetter(opts.cwd, platform);
 
       const hasInstructions =
         typeof opts.instructions === 'string' && opts.instructions.trim().length > 0;
@@ -993,7 +997,7 @@ export function createCodexProvider(providerConfig = {}) {
       }
 
       const resolvedInputs = resolveCodexInvocationInputs(opts, defaults, { operation: 'review' });
-      const args = ['exec', '-s', 'read-only', '-C', opts.cwd];
+      const args = ['exec', '-s', 'read-only', '-C', cwd];
       appendProfileFlag(args, resolvedInputs);
       args.push('review');
 
@@ -1023,7 +1027,7 @@ export function createCodexProvider(providerConfig = {}) {
       return {
         command,
         args,
-        cwd: opts.cwd,
+        cwd,
         stdinText,
         mode: 'read-only',
         requiresGitRepo: true,
@@ -1035,6 +1039,7 @@ export function createCodexProvider(providerConfig = {}) {
     buildWorktreeEditInvocation(opts) {
       assertNonEmptyString(opts?.prompt, 'prompt');
       assertNonEmptyString(opts?.cwd, 'cwd');
+      const cwd = normalizeWindowsDriveLetter(opts.cwd, platform);
       if (opts?.worktreeVerified !== true) {
         throw new Error(
           'Codex buildWorktreeEditInvocation requires a verified isolated worktree (`worktreeVerified: true`).',
@@ -1049,7 +1054,7 @@ export function createCodexProvider(providerConfig = {}) {
         '-s',
         'workspace-write',
         '-C',
-        opts.cwd,
+        cwd,
         '--json',
         '-c',
         'approval_policy="never"',
@@ -1067,7 +1072,7 @@ export function createCodexProvider(providerConfig = {}) {
       return {
         command,
         args,
-        cwd: opts.cwd,
+        cwd,
         stdinText: opts.prompt,
         mode: 'workspace-write',
         requiresGitRepo: true,
@@ -1085,6 +1090,7 @@ export function createCodexProvider(providerConfig = {}) {
       }
       assertNonEmptyString(opts?.prompt, 'prompt');
       assertNonEmptyString(opts?.cwd, 'cwd');
+      const cwd = normalizeWindowsDriveLetter(opts.cwd, platform);
       if (opts?.worktreeVerified !== true) {
         throw new Error(
           'Codex buildWorktreeResumeInvocation requires a verified isolated worktree (`worktreeVerified: true`).',
@@ -1094,7 +1100,7 @@ export function createCodexProvider(providerConfig = {}) {
       const resolvedInputs = resolveCodexInvocationInputs(opts, defaults, {
         operation: 'worktreeResume',
       });
-      const args = ['exec', '-s', 'workspace-write', '-C', opts.cwd];
+      const args = ['exec', '-s', 'workspace-write', '-C', cwd];
       appendProfileFlag(args, resolvedInputs);
       args.push(
         'resume',
@@ -1114,7 +1120,7 @@ export function createCodexProvider(providerConfig = {}) {
       return {
         command,
         args,
-        cwd: opts.cwd,
+        cwd,
         stdinText: opts.prompt,
         mode: 'workspace-write',
         requiresGitRepo: true,

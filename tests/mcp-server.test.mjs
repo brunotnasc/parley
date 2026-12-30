@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { BATCH_JOB_DELIMITER, createParleyServer, parseJobToolText } from '../src/mcp/server.mjs';
 import { MCP_META_KEYS, validateToolArguments } from '../src/mcp/protocol.mjs';
 import { classifyCommonFailureLine, stripOuterAsciiSpaces } from '../src/providers/base.mjs';
+import { createCodexProvider } from '../src/providers/codex.mjs';
 import { ProviderRegistry } from '../src/providers/registry.mjs';
 import { DEFAULT_CONFIG } from '../src/utils/config.mjs';
 import { spawnProcess } from '../src/utils/exec.mjs';
@@ -142,6 +143,211 @@ function createStubProvider(invocationsLog) {
     },
   };
 }
+
+describe('Codex MCP working directory normalization', () => {
+  const sessionId = '00000000-0000-4000-8000-000000000001';
+
+  function mockCodexTurn(onStdoutLine, emittedSessionId, gate) {
+    return {
+      cancel: () => gate?.resolve(),
+      promise: Promise.resolve().then(async () => {
+        onStdoutLine(JSON.stringify({ type: 'thread.started', thread_id: emittedSessionId }));
+        await gate?.promise;
+        onStdoutLine(JSON.stringify({
+          type: 'item.completed',
+          item: { type: 'agent_message', text: 'Example response' },
+        }));
+        onStdoutLine(JSON.stringify({ type: 'turn.completed' }));
+        return { exitCode: 0 };
+      }),
+    };
+  }
+
+  function assertSpawn(spawn, { cwd, mode, subcommand, sessionId: resumeSessionId }) {
+    assert.equal(spawn.args[0], 'exec');
+    assert.equal(spawn.args.filter((arg) => arg === '-s').length, 1);
+    assert.equal(spawn.args[spawn.args.indexOf('-s') + 1], mode);
+    assert.equal(spawn.args.filter((arg) => arg === '-C').length, 1);
+    assert.equal(spawn.args[spawn.args.indexOf('-C') + 1], cwd);
+    assert.equal(spawn.cwd, cwd);
+    assert.deepEqual(
+      spawn.args.filter((arg) => arg === 'resume' || arg === 'review'),
+      subcommand ? [subcommand] : [],
+    );
+    if (subcommand === 'resume') {
+      assert.deepEqual(spawn.args.slice(-3), ['--', resumeSessionId, '-']);
+    }
+  }
+
+  async function createClient(t, provider, {
+    worktreeOps,
+    startTurn = (onStdoutLine) => mockCodexTurn(onStdoutLine, sessionId),
+  } = {}) {
+    const registry = new ProviderRegistry({ defaultProvider: 'codex' }).register(provider);
+    const spawns = [];
+    const client = createInProcessClient({
+      config: { ...DEFAULT_CONFIG },
+      registry,
+      depth: 0,
+      checkGitRepo: async () => true,
+      worktreeOps,
+      spawnFn: ({ args, cwd, onStdoutLine }) => {
+        spawns.push({ args, cwd });
+        return startTurn(onStdoutLine, spawns.length);
+      },
+    });
+    t.after(client.close);
+    await client.request('initialize', {
+      protocolVersion: '2025-03-26',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.0.0' },
+    });
+    client.notify('notifications/initialized', {});
+
+    const request = (name, args) => client.request('tools/call', { name, arguments: args });
+    const call = async (name, args, expected) => {
+      const spawnCount = spawns.length;
+      const response = await request(name, args);
+      assert.equal(response.result?.isError, false, JSON.stringify(response));
+      const result = parseJobToolText(response.result.content[0].text);
+      assert.equal(result.status, 'completed');
+      assert.equal(spawns.length, spawnCount + 1);
+      assertSpawn(spawns[spawnCount], { ...expected, sessionId: args.sessionId });
+      return result;
+    };
+    return { request, call, spawns };
+  }
+
+  it('normalizes the spawned worktree cwd and preserves worktree metadata in all three forms', async (t) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-codex-cwd-'));
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const worktreePath = 'd:\\worktrees\\wt_000000000001';
+    const freshWorktreePath = 'd:\\worktrees\\wt_000000000002';
+    const baseCommit = 'a'.repeat(40);
+    const headCommit = 'b'.repeat(40);
+    const allocatedPaths = [worktreePath, freshWorktreePath];
+    const { call } = await createClient(t, createCodexProvider({}, { platform: 'win32' }), {
+      worktreeOps: {
+        createManagedWorktree: async () => ({
+          worktreePath: allocatedPaths.shift(),
+          baseCommit,
+          warnings: [],
+          removePreSpawnWorktree: async () => ({ removed: true, warning: null }),
+        }),
+        assertValidManagedWorktree: async ({ worktreePath: requestedPath }) => {
+          assert.equal(requestedPath, worktreePath);
+          return { worktreePath, headCommit };
+        },
+      },
+    });
+
+    const edit = await call('parley_edit_worktree', {
+      cwd,
+      prompt: 'Edit the example project',
+    }, { cwd: 'D:\\worktrees\\wt_000000000001', mode: 'workspace-write' });
+    assert.equal(edit.worktreePath, worktreePath);
+    assert.equal(edit.baseCommit, baseCommit);
+    assert.equal(edit.sessionId, sessionId);
+
+    const resumed = await call('parley_edit_worktree', {
+      cwd,
+      sessionId: edit.sessionId,
+      worktreePath: edit.worktreePath,
+      prompt: 'Continue editing',
+    }, { cwd: 'D:\\worktrees\\wt_000000000001', mode: 'workspace-write', subcommand: 'resume' });
+    assert.equal(resumed.worktreePath, worktreePath);
+    assert.equal(resumed.headCommit, headCommit);
+
+    const fresh = await call('parley_edit_worktree', {
+      cwd,
+      sessionId: edit.sessionId,
+      freshWorktree: true,
+      prompt: 'Continue from fresh HEAD',
+    }, { cwd: 'D:\\worktrees\\wt_000000000002', mode: 'workspace-write', subcommand: 'resume' });
+    assert.equal(fresh.worktreePath, freshWorktreePath);
+    assert.equal(fresh.baseCommit, baseCommit);
+  });
+
+  it(
+    'normalizes a real Windows caller cwd before spawning ask, resume, and review',
+    { skip: process.platform !== 'win32' },
+    async (t) => {
+      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-codex-cwd-'));
+      t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+      assert.match(tmpDir, /^[a-z]:[\\/]/i);
+      const cwd = tmpDir[0].toLowerCase() + tmpDir.slice(1);
+      const expectedCwd = tmpDir[0].toUpperCase() + tmpDir.slice(1);
+      const { call } = await createClient(t, createCodexProvider());
+      const expected = { cwd: expectedCwd, mode: 'read-only' };
+
+      const ask = await call('parley_ask', { cwd, prompt: 'Inspect the example project' }, expected);
+      assert.equal(ask.sessionId, sessionId);
+      await call('parley_resume', { cwd, sessionId: ask.sessionId, prompt: 'Continue' }, {
+        ...expected,
+        subcommand: 'resume',
+      });
+      await call('parley_review', { cwd }, { ...expected, subcommand: 'review' });
+    },
+  );
+
+  it(
+    'reserves a Windows worktree across drive-letter casing until the active turn completes',
+    { skip: process.platform !== 'win32' },
+    async (t) => {
+      const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'parley-codex-cwd-'));
+      t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+      const lowerPath = 'd:\\worktrees\\wt_000000000001';
+      const upperPath = 'D:\\worktrees\\wt_000000000001';
+      const otherSessionId = '00000000-0000-4000-8000-000000000002';
+      const firstTurn = Promise.withResolvers();
+      const { request, call, spawns } = await createClient(t, createCodexProvider(), {
+        worktreeOps: {
+          createManagedWorktree: async () => ({
+            worktreePath: lowerPath,
+            baseCommit: 'a'.repeat(40),
+            removePreSpawnWorktree: async () => ({ removed: true, warning: null }),
+          }),
+          assertValidManagedWorktree: async ({ worktreePath }) => ({
+            worktreePath,
+            headCommit: 'b'.repeat(40),
+          }),
+        },
+        startTurn: (onStdoutLine, spawnCount) => spawnCount === 1
+          ? mockCodexTurn(onStdoutLine, sessionId, firstTurn)
+          : mockCodexTurn(onStdoutLine, otherSessionId),
+      });
+
+      const active = await request('parley_edit_worktree', { cwd, prompt: 'Start editing', async: true });
+      assert.equal(active.result?.isError, false, JSON.stringify(active));
+      const running = parseJobToolText(active.result.content[0].text);
+      assert.equal(running.status, 'running');
+      assert.equal(running.worktreePath, lowerPath);
+      assert.equal(spawns.length, 1);
+      const expected = { cwd: upperPath, mode: 'workspace-write' };
+      assertSpawn(spawns[0], expected);
+
+      const continuation = {
+        cwd,
+        sessionId: otherSessionId,
+        worktreePath: upperPath,
+        prompt: 'Continue editing',
+      };
+      const blocked = await request('parley_edit_worktree', continuation);
+      assert.equal(blocked.result?.isError, true, JSON.stringify(blocked));
+      assert.equal(parseJobToolText(blocked.result.content[0].text).errorCode, 'parley_worktree_locked');
+      assert.equal(spawns.length, 1);
+
+      firstTurn.resolve();
+      const status = await request('parley_job_status', { jobId: running.jobId, waitMs: 1_000 });
+      assert.equal(status.result?.isError, false, JSON.stringify(status));
+      assert.equal(parseJobToolText(status.result.content[0].text).status, 'completed');
+
+      const retried = await call('parley_edit_worktree', continuation, { ...expected, subcommand: 'resume' });
+      assert.equal(retried.sessionId, otherSessionId);
+      assert.equal(retried.worktreePath, upperPath);
+    },
+  );
+});
 
 describe('Parley MCP server (in-process transport)', () => {
   it('handles initialize, tools/list, parley_providers, ask, resume, review, and worktree guardrails', async () => {
@@ -1633,7 +1839,6 @@ describe('Parley MCP server (in-process transport)', () => {
       'utf8',
     );
 
-    const { createCodexProvider } = await import('../src/providers/codex.mjs');
     const registry = new ProviderRegistry({ defaultProvider: 'codex' });
     registry.register(createCodexProvider({ command: scriptPath }));
 

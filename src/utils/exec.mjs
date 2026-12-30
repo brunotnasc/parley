@@ -30,6 +30,12 @@ function getEnvCaseInsensitive(env, name) {
   return undefined;
 }
 
+/** Uppercases the drive letter of an absolute Windows path without resolving it. */
+export function normalizeWindowsDriveLetter(targetPath, platform = process.platform) {
+  if (platform !== 'win32' || typeof targetPath !== 'string') return targetPath;
+  return targetPath.replace(/^(?:\\\\[?.]\\)?[a-z](?=:[\\/])/, (match) => match.toUpperCase());
+}
+
 /**
  * Expands Windows batch variables such as `%dp0%`, `%~dp0`, and `%APPDATA%`.
  */
