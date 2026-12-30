@@ -7,10 +7,56 @@ import {
   buildEffectiveEnv,
   expandBatchVariables,
   isSafeExtraPathDir,
+  normalizeWindowsDriveLetter,
   resolveCommand,
   spawnProcess,
   unwrapWindowsCmdShim,
 } from '../src/utils/exec.mjs';
+
+describe('normalizeWindowsDriveLetter', () => {
+  const cases = [
+    ['d:\\Projects\\Foo', 'D:\\Projects\\Foo'],
+    ['d:/Projects/Foo', 'D:/Projects/Foo'],
+    ['\\\\?\\d:\\Foo', '\\\\?\\D:\\Foo'],
+    ['\\\\.\\d:\\Foo', '\\\\.\\D:\\Foo'],
+    ['d:\\', 'D:\\'],
+    ['d:/', 'D:/'],
+    ['d:\\Space Here/../Foo\\ ', 'D:\\Space Here/../Foo\\ '],
+    ['d:/Foo\\../Bar/', 'D:/Foo\\../Bar/'],
+    ['D:\\Foo'],
+    ['\\\\?\\D:\\Foo'],
+    ['d:foo'],
+    ['d:'],
+    ['ä:\\Foo'],
+    ['\\\\server\\share'],
+    ['\\\\?\\UNC\\server\\share'],
+    ['\\\\?\\UNC\\d:\\Foo'],
+    ['\\\\x\\d:\\Foo'],
+    ['//?/d:/Foo'],
+    ['/workspace/example'],
+    ['./sub'],
+    [' d:\\Foo'],
+    ['\td:/Foo'],
+    [''],
+    [undefined],
+    [null],
+    [42],
+    [false],
+    [{ cwd: 'd:\\Foo' }],
+    [['d:\\Foo']],
+  ];
+
+  for (const platform of ['win32', 'linux', 'darwin']) {
+    it('preserves path spelling and is idempotent on ' + platform, () => {
+      for (const [input, windowsPath = input] of cases) {
+        const expected = platform === 'win32' ? windowsPath : input;
+        const actual = normalizeWindowsDriveLetter(input, platform);
+        assert.equal(actual, expected, JSON.stringify(input));
+        assert.equal(normalizeWindowsDriveLetter(actual, platform), actual, JSON.stringify(input));
+      }
+    });
+  }
+});
 
 describe('exec utilities', () => {
   it('expands Windows batch variables case-insensitively and normalizes with path.win32 cross-OS', () => {

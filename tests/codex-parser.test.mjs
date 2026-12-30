@@ -151,6 +151,49 @@ describe('Codex JSONL parser', () => {
 describe('Codex provider invocation builder & safety guardrails', () => {
   const provider = createCodexProvider();
 
+  describe('Windows drive-letter normalization', () => {
+    const cwdCases = [
+      ['d:\\Projects\\Foo', 'D:\\Projects\\Foo'],
+      ['d:/Projects/Foo', 'D:/Projects/Foo'],
+      ['\\\\?\\d:\\Foo', '\\\\?\\D:\\Foo'],
+      ['\\\\.\\d:\\Foo', '\\\\.\\D:\\Foo'],
+      ['D:\\Projects\\Foo', 'D:\\Projects\\Foo'],
+      ['d:foo'],
+      ['\\\\server\\share'],
+    ];
+    const builders = [
+      ['buildAskInvocation'],
+      ['buildResumeInvocation'],
+      ['buildReviewInvocation'],
+      ['buildReviewInvocation', { scope: 'custom', instructions: 'Review the example diff' }],
+      ['buildWorktreeEditInvocation'],
+      ['buildWorktreeResumeInvocation'],
+    ];
+
+    for (const platform of ['win32', 'linux', 'darwin']) {
+      const adapter = createCodexProvider({}, { platform });
+      for (const [builder, options = {}] of builders) {
+        const label = options.scope === 'custom' ? builder + ' with custom scope' : builder;
+        it('sets both working directory fields for ' + label + ' on ' + platform, () => {
+          for (const [cwd, windowsCwd = cwd] of cwdCases) {
+            const expected = platform === 'win32' ? windowsCwd : cwd;
+            const invocation = adapter[builder]({
+              cwd,
+              prompt: 'Inspect the example project',
+              sessionId: '00000000-0000-4000-8000-000000000001',
+              worktreeVerified: true,
+              ...options,
+            });
+            assert.equal(invocation.args.filter((arg) => arg === '-C').length, 1, cwd);
+            const cwdFlag = invocation.args.indexOf('-C');
+            assert.equal(invocation.args[cwdFlag + 1], expected, '-C for ' + cwd);
+            assert.equal(invocation.cwd, expected, 'invocation.cwd for ' + cwd);
+          }
+        });
+      }
+    }
+  });
+
   it('hardcodes read-only sandbox and pipes prompt via stdin for ask', () => {
     const inv = provider.buildAskInvocation({
       cwd: '/workspace/example',
