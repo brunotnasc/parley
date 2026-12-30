@@ -82,10 +82,10 @@ After Step 0 gates pass and immediately before dispatching Round 1, send one sho
 
 | Seat | Agent | Vendor | Model / Effort |
 | :--- | :--- | :--- | :--- |
-| Seat 1 | Antigravity (host-native) | Google | inherited *(or `inherited (<Model>, <Effort>)`)* |
-| Seat 2 | Codex CLI (external) | OpenAI (expected) | default *(or explicit `<model> · <effort>`)* |
+| Seat 1 | Antigravity (host-native) | Google | inherited |
+| Seat 2 | Codex CLI (external) | OpenAI (expected) | gpt-5.4 (configured) · high |
 
-- **Model / Effort honesty:** on a host-native seat, show `inherited (<human-readable model>, <effort>)` only when trusted host context exposes them, otherwise `inherited` (never guess or emit raw internal model slugs). On an external CLI seat, show explicit `model` and/or `reasoningEffort` when passed (for example `gpt-5.4 · high` or `default · high`), and `default` when omitted (Parley config or private CLI config may supply defaults that `parley_providers` does not expose).
+- **Model / Effort honesty:** on a host-native seat, show `inherited (<human-readable model>, <effort>)` only when trusted host context exposes them, otherwise `inherited` (never guess or emit raw internal model slugs). On an external seat, show each explicit `model` or `reasoningEffort` override untagged. For an omitted field, show its non-null `configuredDefaults` value from `parley_providers` tagged `(configured)`. Show `default` for an unknown model and omit unknown effort. Examples include `gpt-5.4 (configured) · high`, `default · medium (configured)`, and `gpt-5.4 (configured) · medium (configured)`. Private CLI config may supply defaults that Parley does not parse.
 - **Vendor qualifier:** keep `(expected)` on stock external seats so unconfirmed upstream routing is never overstated.
 
 Dispatch all selected seats in parallel with the exact same frozen envelope.
@@ -125,10 +125,12 @@ Present a concise, attributed synthesis.
 
    | Seat | Agent | Vendor | Model / Effort | Round 2 |
    | :--- | :--- | :--- | :--- | :--- |
-   | Seat 1 | Antigravity (host-native) | Google | inherited *(or `inherited (<Model>, <Effort>)`)* | ran |
-   | Seat 2 | Codex CLI (external) | OpenAI (expected) | default | ran |
+   | Seat 1 | Antigravity (host-native) | Google | inherited | ran |
+   | Seat 2 | Codex CLI (external) | OpenAI (expected) | gpt-5.4 (configured) · high | ran |
 
-   If a completed external job returns `attribution.requestedModel` that was not explicitly passed by the Chair, update only the model portion of that seat's `Model / Effort` cell to `<requestedModel> (requested)` while preserving any explicit `reasoningEffort` (for example `<requestedModel> (requested) · high`). Add a short disclosure note below the table whenever a seat failed, was disqualified on recount, ran on an unverified/redirected route (`expectedVendor: null`), or had an attribution conflict.
+   For each completed external job, compare `attribution.requestedModel` (or `route.model`) and `route.reasoningEffort` with the values shown in Round 1. For each returned value that fills a gap or differs from the explicit or `(configured)` value shown, update only that portion to `<value> (requested)`. Preserve the other portion unless it also needs updating. A model-only update can read `<requestedModel> (requested) · high` or `<requestedModel> (requested) · medium (configured)`. Never treat `configuredDefaults`, `route`, or `attribution.requestedModel` as confirmation of the upstream model.
+
+   Add a short disclosure note below the table whenever a seat failed, was disqualified on recount, ran on an unverified/redirected route (`expectedVendor: null`), or had an attribution conflict.
 2. **Consensus.** Summarize findings independently shared by eligible seats.
 3. **Key Disagreements & Trade-offs.** Attribute material differences and distinct blind spots to their seats.
 4. **Recommended Decision & Next Steps.** Give the Chair's recommendation, decisive trade-off, and immediate next step. Disclose any critical constraint omitted from the frozen envelope or rerun the affected question with it visible to every seat. Vendor diversity governs seat selection. Weigh claims on evidence so that one reproducible counterexample outweighs two seats' agreement.
